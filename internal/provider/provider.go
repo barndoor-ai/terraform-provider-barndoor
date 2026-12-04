@@ -178,6 +178,7 @@ func (p *BarndoorProvider) DataSources(ctx context.Context) []func() datasource.
 		NewAgentDirectoryDataSource,
 		NewDlpDetectionEngineDataSource,
 		NewIdpSettingsDataSource,
+		NewLlmModelMappingDataSource,
 		NewLlmProviderDataSource,
 		NewLogExportAWSTrustInfoDataSource,
 		NewMcpServerDataSource,

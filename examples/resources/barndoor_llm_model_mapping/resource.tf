@@ -32,3 +32,24 @@ resource "barndoor_llm_model_mapping" "internal_r1" {
 
   reasoning_effort_support = "supported"
 }
+
+# Declare the context window of a self-hosted model that no provider catalog
+# knows. Only on the model's own mapping (kind = "model"); every route to the
+# model inherits it. Removing the attribute clears the override, so the window
+# resolves from the catalog again. Needs Barndoor platform v2.63.0 or later.
+resource "barndoor_llm_model_mapping" "internal_llm" {
+  provider_id    = "22222222-2222-2222-2222-222222222222" # a custom (OpenAI-compatible) provider
+  model_alias    = "internal-llm"
+  upstream_model = "internal-llm"
+
+  context_window_override_tokens = 131072
+}
+
+# The resolved window (read-only): the override, the provider catalog's value,
+# or the provider's public model list, with context_window_source saying which.
+output "internal_llm_context_window" {
+  value = {
+    tokens = barndoor_llm_model_mapping.internal_llm.context_window_tokens
+    source = barndoor_llm_model_mapping.internal_llm.context_window_source
+  }
+}
