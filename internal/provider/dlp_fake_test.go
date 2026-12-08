@@ -161,7 +161,7 @@ type fakeDlpServer struct {
 	nextMetadataPolicyID int
 	// metadataPolicies holds each server's metadata policy record, keyed by
 	// MCP server id. Its rules are the metadata rules of the server's field
-	// control policy, as in production during the rollout.
+	// control policy, where the platform also keeps them.
 	metadataPolicies map[string]*fakeDlpMetadataPolicy
 	// lastMetadataPolicyPutRules records the rules of the last metadata
 	// policy PUT, as sent.

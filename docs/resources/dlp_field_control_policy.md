@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   Manages the Data Protection (DLP) field control policy of one MCP server: per-tool rules that pass, redact, or block specific fields of tool output payloads.
   The platform keeps at most one field control policy per MCP server and organization. Creating this resource fails when a policy already exists for the server — terraform import it instead of recreating it, so out-of-band rules are not silently overwritten.
-  Metadata rules (rules with tool = "*" and at least one when condition) are managed here only when rules lists at least one. Otherwise this resource leaves the server's metadata rules as they are, so they can be managed with barndoor_dlp_metadata_policy instead. Don't list metadata rules here for a server that has a barndoor_dlp_metadata_policy: the two resources would overwrite each other's rules.
+  In an organization with metadata policies (barndoor_dlp_metadata_policy), metadata rules (rules with tool = "*" and at least one when condition) are managed here only when rules lists at least one. Otherwise this resource leaves the server's metadata rules on the server and out of state, and destroying it removes only its field rules, keeping the policy for the metadata rules. Don't list metadata rules here for a server that has a barndoor_dlp_metadata_policy: the two resources would overwrite each other's rules. An imported policy shows only its field rules there, so a configuration that lists metadata rules plans one update after the import. In an organization without metadata policies, this resource manages every rule.
 ---
 
 # barndoor_dlp_field_control_policy (Resource)
@@ -14,7 +14,7 @@ Manages the Data Protection (DLP) field control policy of one MCP server: per-to
 
 The platform keeps at most one field control policy per MCP server and organization. Creating this resource fails when a policy already exists for the server — `terraform import` it instead of recreating it, so out-of-band rules are not silently overwritten.
 
-Metadata rules (rules with `tool = "*"` and at least one `when` condition) are managed here only when `rules` lists at least one. Otherwise this resource leaves the server's metadata rules as they are, so they can be managed with `barndoor_dlp_metadata_policy` instead. Don't list metadata rules here for a server that has a `barndoor_dlp_metadata_policy`: the two resources would overwrite each other's rules.
+In an organization with metadata policies (`barndoor_dlp_metadata_policy`), metadata rules (rules with `tool = "*"` and at least one `when` condition) are managed here only when `rules` lists at least one. Otherwise this resource leaves the server's metadata rules on the server and out of state, and destroying it removes only its field rules, keeping the policy for the metadata rules. Don't list metadata rules here for a server that has a `barndoor_dlp_metadata_policy`: the two resources would overwrite each other's rules. An imported policy shows only its field rules there, so a configuration that lists metadata rules plans one update after the import. In an organization without metadata policies, this resource manages every rule.
 
 ## Example Usage
 
@@ -102,7 +102,7 @@ resource "barndoor_dlp_field_control_policy" "support_guard" {
 - `enabled` (Boolean) Whether the policy is enforced. Defaults to `true`.
 - `rules` (String) Field control rules as a JSON array (`jsonencode([...])`). Each rule is an object with `tool` (tool name), `direction` (only `"output"` is supported), optional `fields` (`[{path, action}]` with `action` of `pass`/`redact`/`block`), optional `when` predicates (`[{path, eq, action, scope}]`), optional `principals` (`[{type: GROUP|ROLE, id}]`), optional `agent_scope` and `principal_scope` (`{mode: ALL|SELECTED|EXCEPT, agent_ids: [...]}` for `agent_scope`; `{mode: ALL|SELECTED|EXCEPT}` for `principal_scope`, next to `principals`) to restrict a rule to, or exempt, specific agents or principals, and an optional `default_action` (`pass`/`block`). Omitting `agent_scope` or `principal_scope` keeps the pre-existing behavior. The API validates the shape and rejects malformed rules with a 409. Omit for an empty rule set.
 
-Don't set `rule_id`: the platform gives each rule an id, reported in `rule_ids`, and the provider sends it back on every update, so an edited rule keeps its id. When `rules` lists no metadata rule (`tool = "*"` with a `when` condition), the server's metadata rules are left as they are and don't show here.
+Don't set `rule_id`: the platform gives each rule an id, reported in `rule_ids`, and the provider sends it back on every update, so an edited rule keeps its id. In an organization with metadata policies, when `rules` lists no metadata rule (`tool = "*"` with a `when` condition), the server's metadata rules are left as they are and don't show here.
 
 ### Read-Only
 

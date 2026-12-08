@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 
 	frameworkresource "github.com/hashicorp/terraform-plugin-framework/resource"
@@ -269,8 +270,7 @@ func TestDlpMetadataPolicyResource_lifecycle(t *testing.T) {
 func TestDlpMetadataPolicyResource_existingPolicyBlocksCreate(t *testing.T) {
 	fake := setupDlpTest(t)
 	fake.seedFieldControlPolicy("srv-drive", "made in the app")
-	fake.seedMetadataRule(t, "srv-drive",
-		`{"tool":"*","direction":"output","when":[{"path":"@mcp.drive.file.labels","eq":"Secret","action":"redact","scope":"field"}]}`)
+	fake.seedMetadataRule(t, "srv-drive")
 
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -319,6 +319,10 @@ func TestDlpMetadataPolicyResource_planTimeChecks(t *testing.T) {
       when    = [{ path = "channel", in = ["shared"], action = "block", scope = "payload" }]
     }`),
 				ExpectError: regexp.MustCompile(`Rule 0 sets\s+.rule_id.`),
+			},
+			{
+				Config:      metadataPolicyConfig("srv-drive", ""),
+				ExpectError: regexp.MustCompile(`Empty metadata policy`),
 			},
 			{
 				Config: `
@@ -447,6 +451,60 @@ resource "barndoor_dlp_metadata_policy" "test" {
 			{
 				Config:   config("block", metadataDriveRuleEdited),
 				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestDlpMetadataPolicyResource_fieldControlDestroyKeepsMetadataRules removes
+// the field control policy while the metadata policy stays: its field rules
+// go, the metadata rules stay with their ids.
+func TestDlpMetadataPolicyResource_fieldControlDestroyKeepsMetadataRules(t *testing.T) {
+	fake := setupDlpTest(t)
+	const metaName = "barndoor_dlp_metadata_policy.test"
+
+	both := `
+resource "barndoor_dlp_field_control_policy" "test" {
+  mcp_server_id = "srv-drive"
+  name          = "Drive field controls"
+  rules = jsonencode([
+    { tool = "files_list", direction = "output", fields = [{ path = "files.owner_email", action = "redact" }] },
+  ])
+}
+` + metadataPolicyConfig("srv-drive", "", metadataDriveRule)
+	// As documented: take mcp_server_id from the field control policy, so
+	// the two are created and updated one after the other.
+	both = strings.Replace(both, `mcp_server_id = "srv-drive"
+`+"\n  rules", `mcp_server_id = barndoor_dlp_field_control_policy.test.mcp_server_id
+`+"\n  rules", 1)
+	if !strings.Contains(both, "barndoor_dlp_field_control_policy.test.mcp_server_id") {
+		t.Fatal("config does not reference the field control policy")
+	}
+
+	var metaRuleID string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             checkAllDlpMetadataPoliciesDeleted(fake),
+		Steps: []resource.TestStep{
+			{
+				Config: both,
+				Check:  captureAttr(metaName, "rule_ids.0", &metaRuleID),
+			},
+			{
+				// The plan after this apply must be empty: the metadata
+				// policy survives the field control policy's destroy.
+				Config: metadataPolicyConfig("srv-drive", "", metadataDriveRule),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					checkAttrEquals(metaName, "rule_ids.0", &metaRuleID),
+					func(*terraform.State) error {
+						field, metadata := fake.storedRules(t, "srv-drive")
+						if len(field) != 0 || len(metadata) != 1 || fakeRuleID(metadata[0]) != metaRuleID {
+							return fmt.Errorf("stored field %v, metadata %v; want no field rules and the metadata rule %s",
+								field, metadata, metaRuleID)
+						}
+						return nil
+					},
+				),
 			},
 		},
 	})

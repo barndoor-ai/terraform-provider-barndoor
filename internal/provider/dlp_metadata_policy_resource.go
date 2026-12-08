@@ -95,8 +95,11 @@ func (r *dlpMetadataPolicyResource) Schema(_ context.Context, _ resource.SchemaR
 			"The platform also lists these rules in the server's field control policy. " +
 			"`barndoor_dlp_field_control_policy` leaves them alone as long as its own `rules` list no metadata " +
 			"rule, so manage a server's field rules there and its metadata rules here. When both resources cover " +
-			"one server, set this resource's `mcp_server_id` from the field control policy's, so the field control " +
-			"policy is created first.\n\n" +
+			"one server, set this resource's `mcp_server_id` from the field control policy's: that creates the " +
+			"field control policy first and keeps the two from updating the server's rules at the same time.\n\n" +
+			"Destroying this resource removes the server's metadata rules and name. Its field rules stay, but the " +
+			"platform deletes a field control policy left with no rule, so a `barndoor_dlp_field_control_policy` " +
+			"with no `rules` for the same server is planned for re-creation afterwards.\n\n" +
 			"The metadata policy API must be enabled for the organization; until it is, the API refuses every " +
 			"request with a 409, and metadata rules are managed in `barndoor_dlp_field_control_policy`'s `rules`.",
 		Attributes: map[string]schema.Attribute{
@@ -149,9 +152,10 @@ func (r *dlpMetadataPolicyResource) Schema(_ context.Context, _ resource.SchemaR
 				CustomType: jsontypes.NormalizedType{},
 			},
 			"rule_ids": schema.ListAttribute{
-				MarkdownDescription: "The platform's id for each rule in `rules`, in the same order.",
-				ElementType:         types.StringType,
-				Computed:            true,
+				MarkdownDescription: "The platform's id for each rule in `rules`, in the same order. An entry " +
+					"is null for a rule the platform hasn't given an id yet; it gets one on the next update.",
+				ElementType: types.StringType,
+				Computed:    true,
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Whether the server's Data Protection controls are on. Shared with the " +
@@ -163,6 +167,9 @@ func (r *dlpMetadataPolicyResource) Schema(_ context.Context, _ resource.SchemaR
 				MarkdownDescription: "The server's field control policy, which also lists these rules. The " +
 					"platform creates it when the server has none.",
 				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 			},
 			"version": schema.Int64Attribute{
 				MarkdownDescription: "Server-managed revision counter; bumps on every write to the server's " +
@@ -244,6 +251,11 @@ func (r *dlpMetadataPolicyResource) ValidateConfig(ctx context.Context, req reso
 		}
 	}
 	validateNoDlpRuleIDs(rules, p, &resp.Diagnostics)
+	if len(rules) == 0 && cfg.Name.IsNull() {
+		resp.Diagnostics.AddAttributeError(p, "Empty metadata policy",
+			"A metadata policy needs at least one rule or a `name`. To remove the server's metadata rules, "+
+				"destroy this resource instead.")
+	}
 }
 
 func (r *dlpMetadataPolicyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {

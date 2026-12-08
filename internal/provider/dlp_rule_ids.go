@@ -176,15 +176,25 @@ func assignDlpRuleIDs(planned, stored []dlpRule) []dlpRule {
 		}
 	}
 	// Pairing by position only: a different position could be an edit or a
-	// delete plus an unrelated add, and a wrong pairing hands a rule an id
-	// (and the checks the API skips for a kept rule) that was never checked
-	// against its content.
+	// delete plus an unrelated add, and a wrong pairing would carry one rule's
+	// id over to an unrelated rule.
 	for i := range out {
 		if !matched[i] && i < len(stored) && !used[i] && storedIDs[i] != "" {
 			setID(i, i)
 		}
 	}
 	return out
+}
+
+// dlpRulesCarryIDs reports whether any rule has an id: the API shows them
+// only to organizations with metadata policies.
+func dlpRulesCarryIDs(rules []dlpRule) bool {
+	for _, r := range rules {
+		if dlpRuleID(r) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // stripDlpRuleIDs returns the rules without their ids, and the ids in the

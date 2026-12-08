@@ -5,7 +5,8 @@ subcategory: ""
 description: |-
   Manages the Data Protection (DLP) metadata policy of one MCP server: ordered rules that act on connector signals, such as a Google Drive label or a Slack channel, rather than on a tool's fields.
   An MCP server has at most one metadata policy. Creating this resource fails when the server already has one; terraform import it instead.
-  The platform also lists these rules in the server's field control policy. barndoor_dlp_field_control_policy leaves them alone as long as its own rules list no metadata rule, so manage a server's field rules there and its metadata rules here. When both resources cover one server, set this resource's mcp_server_id from the field control policy's, so the field control policy is created first.
+  The platform also lists these rules in the server's field control policy. barndoor_dlp_field_control_policy leaves them alone as long as its own rules list no metadata rule, so manage a server's field rules there and its metadata rules here. When both resources cover one server, set this resource's mcp_server_id from the field control policy's: that creates the field control policy first and keeps the two from updating the server's rules at the same time.
+  Destroying this resource removes the server's metadata rules and name. Its field rules stay, but the platform deletes a field control policy left with no rule, so a barndoor_dlp_field_control_policy with no rules for the same server is planned for re-creation afterwards.
   The metadata policy API must be enabled for the organization; until it is, the API refuses every request with a 409, and metadata rules are managed in barndoor_dlp_field_control_policy's rules.
 ---
 
@@ -15,7 +16,9 @@ Manages the Data Protection (DLP) metadata policy of one MCP server: ordered rul
 
 An MCP server has at most one metadata policy. Creating this resource fails when the server already has one; `terraform import` it instead.
 
-The platform also lists these rules in the server's field control policy. `barndoor_dlp_field_control_policy` leaves them alone as long as its own `rules` list no metadata rule, so manage a server's field rules there and its metadata rules here. When both resources cover one server, set this resource's `mcp_server_id` from the field control policy's, so the field control policy is created first.
+The platform also lists these rules in the server's field control policy. `barndoor_dlp_field_control_policy` leaves them alone as long as its own `rules` list no metadata rule, so manage a server's field rules there and its metadata rules here. When both resources cover one server, set this resource's `mcp_server_id` from the field control policy's: that creates the field control policy first and keeps the two from updating the server's rules at the same time.
+
+Destroying this resource removes the server's metadata rules and name. Its field rules stay, but the platform deletes a field control policy left with no rule, so a `barndoor_dlp_field_control_policy` with no `rules` for the same server is planned for re-creation afterwards.
 
 The metadata policy API must be enabled for the organization; until it is, the API refuses every request with a 409, and metadata rules are managed in `barndoor_dlp_field_control_policy`'s `rules`.
 
@@ -100,7 +103,7 @@ Don't set `rule_id`: the platform gives each rule an id, reported in `rule_ids`,
 - `field_control_policy_id` (String) The server's field control policy, which also lists these rules. The platform creates it when the server has none.
 - `id` (String) Metadata policy UUID assigned by the API; also the `terraform import` key.
 - `org_id` (String) Organization the policy belongs to, resolved from the provider credential's token claims.
-- `rule_ids` (List of String) The platform's id for each rule in `rules`, in the same order.
+- `rule_ids` (List of String) The platform's id for each rule in `rules`, in the same order. An entry is null for a rule the platform hasn't given an id yet; it gets one on the next update.
 - `updated_at` (String) When the policy was last updated (RFC 3339).
 - `updated_by` (String) Subject that last updated the policy.
 - `version` (Number) Server-managed revision counter; bumps on every write to the server's rules.

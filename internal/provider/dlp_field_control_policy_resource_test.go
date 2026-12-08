@@ -464,8 +464,6 @@ func TestDlpFieldControlPolicyResource_ruleIDsKeptOnEdit(t *testing.T) {
 	})
 }
 
-const fieldPolicyMetadataRule = `{"tool":"*","direction":"output","when":[{"path":"@mcp.drive.file.labels","eq":"Secret","action":"redact","scope":"field"}]}`
-
 func TestDlpFieldControlPolicyResource_leavesMetadataRulesAlone(t *testing.T) {
 	fake := setupDlpTest(t)
 	const name = "barndoor_dlp_field_control_policy.test"
@@ -480,7 +478,7 @@ func TestDlpFieldControlPolicyResource_leavesMetadataRulesAlone(t *testing.T) {
 			},
 			{
 				// A metadata rule added outside this resource is not drift.
-				PreConfig: func() { fake.seedMetadataRule(t, "srv-drive", fieldPolicyMetadataRule) },
+				PreConfig: func() { fake.seedMetadataRule(t, "srv-drive") },
 				Config:    fieldPolicyConfig("srv-drive", "tf-dlp-field-only", fieldPolicyRules),
 				PlanOnly:  true,
 			},
@@ -610,6 +608,116 @@ func TestDlpFieldControlPolicyResource_ruleIDInConfigFailsAtPlanTime(t *testing.
   ])
 `),
 				ExpectError: regexp.MustCompile(`Rule 0 sets\s+.rule_id.`),
+			},
+		},
+	})
+}
+
+func TestBuildDlpFieldControlPolicyUpdateRequest_KeepsConfiguredOrderAcrossKinds(t *testing.T) {
+	plan := &dlpFieldControlPolicyResourceModel{
+		Name:    types.StringValue("Policy"),
+		Enabled: types.BoolValue(true),
+		Rules: jsontypes.NewNormalizedValue(`[
+			{"tool":"*","direction":"output","when":[{"path":"@x","eq":"b","action":"block","scope":"payload"}]},
+			{"tool":"search","direction":"output","fields":[{"path":"a","action":"block"}]}
+		]`),
+	}
+	stored := json.RawMessage(`[
+		{"tool":"search","direction":"output","fields":[{"path":"a","action":"redact"}],"rule_id":"f"},
+		{"tool":"*","direction":"output","when":[{"path":"@x","eq":"a","action":"block","scope":"payload"}],"rule_id":"m"}
+	]`)
+	body, err := buildDlpFieldControlPolicyUpdateRequest(plan, stored)
+	if err != nil {
+		t.Fatalf("buildDlpFieldControlPolicyUpdateRequest: %v", err)
+	}
+	rules, err := parseDlpRules(body.Rules)
+	if err != nil {
+		t.Fatalf("parse sent rules: %v", err)
+	}
+	if len(rules) != 2 || !isDlpMetadataRule(rules[0]) || isDlpMetadataRule(rules[1]) {
+		t.Fatalf("sent rules lost the configured order: %s", body.Rules)
+	}
+	// Each edited rule keeps the id of the stored rule of its own kind.
+	if got := dlpRuleID(rules[0]); got != "m" {
+		t.Errorf("metadata rule id = %q, want m", got)
+	}
+	if got := dlpRuleID(rules[1]); got != "f" {
+		t.Errorf("field rule id = %q, want f", got)
+	}
+}
+
+func TestDlpFieldControlPolicyResource_ruleIDsHiddenManagesEveryRule(t *testing.T) {
+	fake := setupDlpTest(t)
+	fake.setRuleIDsHidden(true)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fieldPolicyConfig("srv-drive", "tf-dlp-no-ids", fieldPolicyRules),
+			},
+			{
+				// Without metadata policies, a metadata rule the
+				// configuration doesn't list is drift, removed as before.
+				PreConfig: func() { fake.seedMetadataRule(t, "srv-drive") },
+				Config:    fieldPolicyConfig("srv-drive", "tf-dlp-no-ids", fieldPolicyRules),
+				Check: func(*terraform.State) error {
+					if _, metadata := fake.storedRules(t, "srv-drive"); len(metadata) != 0 {
+						return fmt.Errorf("metadata rule not removed: %v", metadata)
+					}
+					return nil
+				},
+			},
+		},
+	})
+}
+
+func TestDlpFieldControlPolicyResource_importThenAdoptListedMetadataRules(t *testing.T) {
+	fake := setupDlpTest(t)
+	fake.seedFieldControlPolicy("srv-import", "tf-dlp-imported")
+	fake.seedMetadataRule(t, "srv-import")
+	const name = "barndoor_dlp_field_control_policy.test"
+	const seededPolicyID = "abab0000-0000-0000-0000-000000000001"
+	const seededRuleID = "00000000-0000-4000-8000-000000000001"
+	config := fieldPolicyConfig("srv-import", "tf-dlp-imported", `
+  rules = jsonencode([
+    {
+      tool      = "*"
+      direction = "output"
+      when      = [{ path = "@mcp.drive.file.labels", eq = "Secret", action = "redact", scope = "field" }]
+    },
+  ])
+`)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				// An imported policy shows only its field rules (none here).
+				Config:             config,
+				ResourceName:       name,
+				ImportState:        true,
+				ImportStateId:      seededPolicyID,
+				ImportStatePersist: true,
+				ImportStateCheck: func(states []*terraform.InstanceState) error {
+					if got := states[0].Attributes["rule_ids.#"]; got != "0" {
+						return fmt.Errorf("imported rule_ids.# = %s, want 0", got)
+					}
+					return nil
+				},
+			},
+			{
+				// The configuration lists the metadata rule, so the next
+				// apply takes it back, keeping its id.
+				Config: config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "rule_ids.#", "1"),
+					resource.TestCheckResourceAttr(name, "rule_ids.0", seededRuleID),
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
 			},
 		},
 	})

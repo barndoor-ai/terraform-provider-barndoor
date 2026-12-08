@@ -27,8 +27,8 @@ import (
 // ids sent are dropped, and the metadata-policy routes answer 409.
 //
 // A server's metadata policy is a record (id, name) next to the metadata
-// rules held in its field control policy, as production keeps them during the
-// rollout: a metadata write keeps the field rules first, then the metadata
+// rules held in its field control policy, where the platform also keeps
+// them: a metadata write keeps the field rules first, then the metadata
 // rules in the order sent; a field-control write syncs the record.
 
 type fakeDlpMetadataPolicy struct {
@@ -451,9 +451,12 @@ func (f *fakeDlpServer) writeMetadataRules(w http.ResponseWriter, storedLegacy, 
 	return fakeMarshalRules(all), true
 }
 
-// seedMetadataRule appends a metadata rule (with a new id) to the server's
-// field control policy out-of-band, as if added in the app.
-func (f *fakeDlpServer) seedMetadataRule(t *testing.T, mcpServerID, rule string) {
+// fakeSeededMetadataRule is the metadata rule seedMetadataRule adds.
+const fakeSeededMetadataRule = `{"tool":"*","direction":"output","when":[{"path":"@mcp.drive.file.labels","eq":"Secret","action":"redact","scope":"field"}]}`
+
+// seedMetadataRule appends fakeSeededMetadataRule (with a new id) to the
+// server's field control policy out-of-band, as if added in the app.
+func (f *fakeDlpServer) seedMetadataRule(t *testing.T, mcpServerID string) {
 	t.Helper()
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -463,7 +466,7 @@ func (f *fakeDlpServer) seedMetadataRule(t *testing.T, mcpServerID, rule string)
 	}
 	rules := fakeParseRules(row.Rules)
 	var r map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(rule), &r); err != nil {
+	if err := json.Unmarshal([]byte(fakeSeededMetadataRule), &r); err != nil {
 		t.Fatalf("seed rule: %v", err)
 	}
 	f.nextRuleID++

@@ -78,11 +78,14 @@ func (r *dlpFieldControlPolicyResource) Schema(_ context.Context, _ resource.Sch
 			"The platform keeps at most one field control policy per MCP server and organization. Creating " +
 			"this resource fails when a policy already exists for the server — `terraform import` it " +
 			"instead of recreating it, so out-of-band rules are not silently overwritten.\n\n" +
-			"Metadata rules (rules with `tool = \"*\"` and at least one `when` condition) are managed here only " +
-			"when `rules` lists at least one. Otherwise this resource leaves the server's metadata rules as they " +
-			"are, so they can be managed with `barndoor_dlp_metadata_policy` instead. Don't list metadata rules " +
-			"here for a server that has a `barndoor_dlp_metadata_policy`: the two resources would overwrite each " +
-			"other's rules.",
+			"In an organization with metadata policies (`barndoor_dlp_metadata_policy`), metadata rules (rules " +
+			"with `tool = \"*\"` and at least one `when` condition) are managed here only when `rules` lists at " +
+			"least one. Otherwise this resource leaves the server's metadata rules on the server and out of " +
+			"state, and destroying it removes only its field rules, keeping the policy for the metadata rules. " +
+			"Don't list metadata rules here for a server that has a `barndoor_dlp_metadata_policy`: the two " +
+			"resources would overwrite each other's rules. An imported policy shows only its field rules there, " +
+			"so a configuration that lists metadata rules plans one update after the import. In an organization " +
+			"without metadata policies, this resource manages every rule.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Policy UUID assigned by the API; also the `terraform import` key.",
@@ -136,9 +139,9 @@ func (r *dlpFieldControlPolicyResource) Schema(_ context.Context, _ resource.Sch
 					"behavior. The API validates the shape and rejects malformed rules with a 409. Omit " +
 					"for an empty rule set.\n\n" +
 					"Don't set `rule_id`: the platform gives each rule an id, reported in `rule_ids`, and the " +
-					"provider sends it back on every update, so an edited rule keeps its id. When `rules` lists " +
-					"no metadata rule (`tool = \"*\"` with a `when` condition), the server's metadata rules are " +
-					"left as they are and don't show here.",
+					"provider sends it back on every update, so an edited rule keeps its id. In an organization " +
+					"with metadata policies, when `rules` lists no metadata rule (`tool = \"*\"` with a `when` " +
+					"condition), the server's metadata rules are left as they are and don't show here.",
 				Optional:   true,
 				CustomType: jsontypes.NormalizedType{},
 			},
@@ -214,7 +217,8 @@ func (r *dlpFieldControlPolicyResource) ValidateConfig(ctx context.Context, req 
 	}
 }
 
-// ModifyPlan warns when the plan drops the last metadata rule from `rules`:
+// ModifyPlan warns when the plan drops the last metadata rule from `rules` in
+// an organization whose rules carry ids (the ones with metadata policies):
 // from then on the resource leaves the server's metadata rules alone, so the
 // apply keeps them rather than deleting them.
 func (r *dlpFieldControlPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -227,13 +231,38 @@ func (r *dlpFieldControlPolicyResource) ModifyPlan(ctx context.Context, req reso
 	if resp.Diagnostics.HasError() || plan.Rules.IsUnknown() {
 		return
 	}
-	if dlpRulesListMetadata(state.Rules) && !dlpRulesListMetadata(plan.Rules) {
+	if dlpRulesListMetadata(state.Rules) && !dlpRulesListMetadata(plan.Rules) && dlpListHasValue(state.RuleIDs) {
 		resp.Diagnostics.AddAttributeWarning(path.Root("rules"), "Metadata rules are kept",
 			"`rules` no longer lists a metadata rule (`tool = \"*\"` with a `when` condition), so this resource "+
 				"stops managing the server's metadata rules: the apply keeps them on the server instead of deleting "+
-				"them. Manage them with `barndoor_dlp_metadata_policy` (import the server's metadata policy), or "+
-				"delete them there.")
+				"them. Manage or delete them with `barndoor_dlp_metadata_policy` (import the server's metadata "+
+				"policy).")
 	}
+}
+
+// dlpUnmanagedMetadataRules returns the stored metadata rules a field control
+// policy whose `rules` list none must keep: all of them when the stored rules
+// carry ids (the organization has metadata policies), else none (ok false).
+func dlpUnmanagedMetadataRules(stored json.RawMessage) ([]dlpRule, bool) {
+	rules, err := parseDlpRules(stored)
+	if err != nil || !dlpRulesCarryIDs(rules) {
+		return nil, false
+	}
+	_, metadata := splitDlpRules(rules)
+	return metadata, true
+}
+
+// dlpListHasValue reports whether a list holds a non-null element.
+func dlpListHasValue(l types.List) bool {
+	if l.IsNull() || l.IsUnknown() {
+		return false
+	}
+	for _, e := range l.Elements() {
+		if !e.IsNull() && !e.IsUnknown() {
+			return true
+		}
+	}
+	return false
 }
 
 // dlpRulesListMetadata reports whether a rules value lists a metadata rule,
@@ -398,8 +427,29 @@ func (r *dlpFieldControlPolicyResource) Delete(ctx context.Context, req resource
 		return
 	}
 
-	err := doJSON(ctx, r.client, http.MethodDelete,
-		dlpAPIPrefix+"/field-control-policies/"+state.ID.ValueString(), nil, nil)
+	policyPath := dlpAPIPrefix + "/field-control-policies/" + state.ID.ValueString()
+
+	// Deleting the policy deletes the server's metadata rules with it. When
+	// this resource leaves them to barndoor_dlp_metadata_policy, remove only
+	// the field rules and keep the policy for them.
+	if !dlpRulesListMetadata(state.Rules) {
+		var stored dlpFieldControlPolicyResponse
+		if err := doJSON(ctx, r.client, http.MethodGet, policyPath, nil, &stored); err != nil {
+			if !isNotFound(err) {
+				addDlpFieldControlPolicyAPIError(&resp.Diagnostics, "read the field control policy before deleting it", err)
+			}
+			return
+		}
+		if metadata, ok := dlpUnmanagedMetadataRules(stored.Rules); ok && len(metadata) > 0 {
+			body := &dlpFieldControlPolicyUpdateRequest{Name: stored.Name, Enabled: stored.Enabled, Rules: marshalDlpRules(metadata)}
+			if err := doJSON(ctx, r.client, http.MethodPut, policyPath, body, nil); err != nil && !isNotFound(err) {
+				addDlpFieldControlPolicyAPIError(&resp.Diagnostics, "remove the field rules of the field control policy", err)
+			}
+			return
+		}
+	}
+
+	err := doJSON(ctx, r.client, http.MethodDelete, policyPath, nil, nil)
 	if err != nil && !isNotFound(err) {
 		addDlpFieldControlPolicyAPIError(&resp.Diagnostics, "delete the field control policy", err)
 	}
@@ -543,9 +593,11 @@ func buildDlpFieldControlPolicyUpsertRequest(plan *dlpFieldControlPolicyResource
 //
 //   - planned rules take the ids of the stored rules of the same kind
 //     (assignDlpRuleIDs), so rules that survive the change keep their ids;
-//   - when the plan lists no metadata rule, the stored metadata rules are sent
-//     back unchanged after the planned rules, since this resource doesn't
-//     manage them then.
+//   - when the plan lists no metadata rule and the organization's rules carry
+//     ids, the stored metadata rules are sent back unchanged after the
+//     planned rules, since this resource doesn't manage them then. Without
+//     ids (an organization without metadata policies) every rule is managed,
+//     as before.
 func buildDlpFieldControlPolicyUpdateRequest(plan *dlpFieldControlPolicyResourceModel, stored json.RawMessage) (*dlpFieldControlPolicyUpdateRequest, error) {
 	raw, err := dlpPlannedRules(plan.Rules)
 	if err != nil {
@@ -566,7 +618,10 @@ func buildDlpFieldControlPolicyUpdateRequest(plan *dlpFieldControlPolicyResource
 
 	var rules []dlpRule
 	if len(plannedMetadata) == 0 {
-		rules = append(field, storedMetadata...)
+		rules = field
+		if kept, ok := dlpUnmanagedMetadataRules(stored); ok {
+			rules = append(rules, kept...)
+		}
 	} else {
 		// Both kinds are managed: keep the configured order.
 		metadata := assignDlpRuleIDs(plannedMetadata, storedMetadata)
@@ -590,12 +645,13 @@ func buildDlpFieldControlPolicyUpdateRequest(plan *dlpFieldControlPolicyResource
 // model. prior is the plan (Create/Update) or previous state (Read), used to
 // settle an empty rules array back to null when the configuration said
 // nothing, and to tell whether this resource manages the server's metadata
-// rules: only when prior lists one. Otherwise they are left out of state.
-// Rule ids move from `rules` to `rule_ids`.
+// rules: when prior lists one, or when the organization's rules carry no ids
+// (it has no metadata policies). Otherwise they are left out of state. Rule
+// ids move from `rules` to `rule_ids`.
 func applyDlpFieldControlPolicyResponse(policy *dlpFieldControlPolicyResponse, prior *dlpFieldControlPolicyResourceModel) dlpFieldControlPolicyResourceModel {
 	rules, ruleIDs := policy.Rules, types.ListValueMust(types.StringType, nil)
 	if parsed, err := parseDlpRules(policy.Rules); err == nil {
-		if !dlpRulesListMetadata(prior.Rules) {
+		if !dlpRulesListMetadata(prior.Rules) && dlpRulesCarryIDs(parsed) {
 			parsed, _ = splitDlpRules(parsed)
 		}
 		var ids []string
