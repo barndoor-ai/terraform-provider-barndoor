@@ -745,3 +745,107 @@ func TestDlpFieldControlPolicyResource_ruleIDsHiddenDestroyDeletesEveryRule(t *t
 		},
 	})
 }
+
+// TestDlpFieldControlPolicyResource_metadataProbeErrorFailsDestroy: when the
+// provider can't tell whether the server has a metadata policy, destroy fails
+// instead of a DELETE that would take the metadata policy with it.
+func TestDlpFieldControlPolicyResource_metadataProbeErrorFailsDestroy(t *testing.T) {
+	fake := setupDlpTest(t)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             checkAllDlpFieldControlPoliciesDeleted(fake),
+		Steps: []resource.TestStep{
+			{Config: fieldPolicyConfig("srv-probe", "tf-dlp-probe", fieldPolicyRules)},
+			{
+				PreConfig:   func() { fake.setMetadataListDown(true) },
+				Config:      `locals {}`,
+				ExpectError: regexp.MustCompile(`(?s)check whether the server has a metadata policy`),
+			},
+			{
+				PreConfig: func() {
+					if field, _ := fake.storedRules(t, "srv-probe"); len(field) != 1 {
+						t.Fatalf("stored field rules %v after the failed destroy; want the policy kept", field)
+					}
+					fake.setMetadataListDown(false)
+				},
+				Config: `locals {}`,
+			},
+		},
+	})
+}
+
+// TestDlpFieldControlPolicyResource_createTakesOverOnlyAnEmptyMatchingPolicy:
+// Create takes over a policy left behind for a metadata policy only when it
+// has no field rules, the configuration lists no metadata rules, and
+// `enabled` matches; otherwise it points to import as before.
+func TestDlpFieldControlPolicyResource_createTakesOverOnlyAnEmptyMatchingPolicy(t *testing.T) {
+	metadataRules := `
+  rules = jsonencode([
+    {
+      tool      = "*"
+      direction = "output"
+      when      = [{ path = "@mcp.drive.file.labels", eq = "Internal", action = "redact", scope = "field" }]
+    },
+  ])
+`
+	importHint := regexp.MustCompile(`(?s)already has field control policy.*terraform import`)
+	cases := map[string]struct {
+		setup  func(t *testing.T, fake *fakeDlpServer)
+		config string
+		want   *regexp.Regexp
+	}{
+		"has field rules": {
+			setup: func(t *testing.T, fake *fakeDlpServer) {
+				fake.editFieldPolicy(t, "srv-guard", func(p *fakeDlpFieldControlPolicy) {
+					p.Rules = json.RawMessage(`[{"tool":"files_list","direction":"output","fields":[{"path":"owner","action":"redact"}]}]`)
+				})
+				fake.seedMetadataRule(t, "srv-guard")
+			},
+			config: fieldPolicyRules,
+			want:   importHint,
+		},
+		"config lists metadata rules": {
+			setup:  func(t *testing.T, fake *fakeDlpServer) { fake.seedMetadataRule(t, "srv-guard") },
+			config: metadataRules,
+			want:   importHint,
+		},
+		"enabled differs": {
+			setup: func(t *testing.T, fake *fakeDlpServer) {
+				fake.seedMetadataRule(t, "srv-guard")
+				fake.editFieldPolicy(t, "srv-guard", func(p *fakeDlpFieldControlPolicy) { p.Enabled = false })
+			},
+			config: fieldPolicyRules,
+			want:   importHint,
+		},
+		"metadata probe fails": {
+			setup: func(t *testing.T, fake *fakeDlpServer) {
+				fake.seedMetadataRule(t, "srv-guard")
+				fake.setMetadataListDown(true)
+			},
+			config: fieldPolicyRules,
+			want:   regexp.MustCompile(`(?s)check whether the server has a metadata policy`),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			fake := setupDlpTest(t)
+			fake.seedFieldControlPolicy("srv-guard", "made in the app")
+			tc.setup(t, fake)
+			before, _ := json.Marshal(fake.fieldPolicyForServer("srv-guard"))
+
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{
+						Config:      fieldPolicyConfig("srv-guard", "tf-dlp-guard", tc.config),
+						ExpectError: tc.want,
+					},
+				},
+			})
+			if after, _ := json.Marshal(fake.fieldPolicyForServer("srv-guard")); string(after) != string(before) {
+				t.Errorf("policy changed by a refused create:\nbefore %s\nafter  %s", before, after)
+			}
+		})
+	}
+}

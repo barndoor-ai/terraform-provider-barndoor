@@ -239,6 +239,10 @@ func (f *fakeDlpServer) handleMetadataPolicies(w http.ResponseWriter, r *http.Re
 	}
 
 	id := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/api/dlp/admin/v1/metadata-policies"), "/")
+	if id == "" && r.Method == http.MethodGet && f.metadataListDown {
+		writeJSONMessage(w, http.StatusInternalServerError, "internal error")
+		return
+	}
 	switch {
 	case id == "" && r.Method == http.MethodGet:
 		items := []map[string]any{}
@@ -474,6 +478,26 @@ func (f *fakeDlpServer) seedMetadataRule(t *testing.T, mcpServerID string) {
 	row.Rules = fakeMarshalRules(append(rules, r))
 	row.Version++
 	f.syncMetadataPolicy(row)
+}
+
+// setMetadataListDown makes GET /metadata-policies fail (true) or work again.
+func (f *fakeDlpServer) setMetadataListDown(down bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.metadataListDown = down
+}
+
+// editFieldPolicy changes the server's field control policy out-of-band.
+func (f *fakeDlpServer) editFieldPolicy(t *testing.T, mcpServerID string, edit func(p *fakeDlpFieldControlPolicy)) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	row := f.fieldPolicyForServer(mcpServerID)
+	if row == nil {
+		t.Fatalf("fake has no field control policy for %q", mcpServerID)
+	}
+	edit(row)
+	row.Version++
 }
 
 // storedRules returns the stored rules (ids included) of the server's field

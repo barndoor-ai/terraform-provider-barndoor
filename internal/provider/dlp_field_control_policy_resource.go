@@ -82,8 +82,8 @@ func (r *dlpFieldControlPolicyResource) Schema(_ context.Context, _ resource.Sch
 			"with `tool = \"*\"` and at least one `when` condition) are managed here only when `rules` lists at " +
 			"least one. Otherwise this resource leaves the server's metadata rules on the server and out of " +
 			"state. When the server has a metadata policy, destroying this resource removes only its field " +
-			"rules and keeps the policy for the metadata policy, and creating it takes over such a policy " +
-			"(one with no field rules) instead of failing. " +
+			"rules and keeps the policy that holds the metadata policy, and creating it takes over such a policy " +
+			"(one with no field rules and the same `enabled`) instead of failing. " +
 			"Don't list metadata rules here for a server that has a `barndoor_dlp_metadata_policy`: the two " +
 			"resources would overwrite each other's rules. An imported policy shows only its field rules there, " +
 			"so a configuration that lists metadata rules plans one update after the import. In an organization " +
@@ -318,7 +318,13 @@ func (r *dlpFieldControlPolicyResource) Create(ctx context.Context, req resource
 	mcpServerID := plan.McpServerID.ValueString()
 	for i := range existing.Items {
 		if existing.Items[i].McpServerID == mcpServerID {
-			if r.canAdopt(ctx, &existing.Items[i], &plan) {
+			adopt, err := r.canAdopt(ctx, &existing.Items[i], &plan)
+			if err != nil {
+				addDlpFieldControlPolicyAPIError(&resp.Diagnostics,
+					"check whether the server has a metadata policy before creating the field control policy", err)
+				return
+			}
+			if adopt {
 				r.adopt(ctx, &existing.Items[i], &plan, resp)
 				return
 			}
@@ -437,7 +443,18 @@ func (r *dlpFieldControlPolicyResource) Delete(ctx context.Context, req resource
 	// this resource leaves metadata rules to barndoor_dlp_metadata_policy and
 	// the server has a metadata policy, remove only the field rules and keep
 	// the policy for it.
-	if !dlpRulesListMetadata(state.Rules) && r.hasMetadataPolicy(ctx, state.McpServerID.ValueString()) {
+	keep := false
+	if !dlpRulesListMetadata(state.Rules) {
+		var err error
+		if keep, err = r.hasMetadataPolicy(ctx, state.McpServerID.ValueString()); err != nil {
+			// Unsure, don't delete: a DELETE would take the metadata policy
+			// with it.
+			addDlpFieldControlPolicyAPIError(&resp.Diagnostics,
+				"check whether the server has a metadata policy before deleting the field control policy", err)
+			return
+		}
+	}
+	if keep {
 		var stored dlpFieldControlPolicyResponse
 		if err := doJSON(ctx, r.client, http.MethodGet, policyPath, nil, &stored); err != nil {
 			if !isNotFound(err) {
@@ -465,40 +482,53 @@ func (r *dlpFieldControlPolicyResource) Delete(ctx context.Context, req resource
 }
 
 // hasMetadataPolicy reports whether the server has a metadata policy. An
-// organization without metadata policies (the API answers 409), or any other
-// error, counts as no.
-func (r *dlpFieldControlPolicyResource) hasMetadataPolicy(ctx context.Context, mcpServerID string) bool {
+// organization without metadata policies (the API's 409
+// metadata_policies_not_enabled) has none; any other error is returned.
+func (r *dlpFieldControlPolicyResource) hasMetadataPolicy(ctx context.Context, mcpServerID string) (bool, error) {
 	var page struct {
 		Items []struct {
 			McpServerID string `json:"mcp_server_id"`
 		} `json:"items"`
 	}
 	if err := doJSON(ctx, r.client, http.MethodGet, dlpAPIPrefix+"/metadata-policies", nil, &page); err != nil {
-		return false
+		if apiErr, ok := asAPIError(err); ok && apiErr.status == http.StatusConflict &&
+			dlpErrorCode(apiErr) == dlpMetadataPoliciesNotEnabledCode {
+			return false, nil
+		}
+		return false, err
 	}
 	for _, item := range page.Items {
 		if item.McpServerID == mcpServerID {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // canAdopt reports whether Create may take over an existing policy: one with
 // no field rules, for a server with a metadata policy, planned without
-// metadata rules of its own (which would overwrite the metadata policy's).
-func (r *dlpFieldControlPolicyResource) canAdopt(ctx context.Context, existing *dlpFieldControlPolicyResponse, plan *dlpFieldControlPolicyResourceModel) bool {
-	if dlpRulesListMetadata(plan.Rules) {
-		return false
+// metadata rules of its own (which would overwrite the metadata policy's) and
+// with the same `enabled` (shared with the metadata policy, so a server
+// switched off in the app isn't switched back on without an import first).
+func (r *dlpFieldControlPolicyResource) canAdopt(ctx context.Context, existing *dlpFieldControlPolicyResponse, plan *dlpFieldControlPolicyResourceModel) (bool, error) {
+	if dlpRulesListMetadata(plan.Rules) || existing.Enabled != plan.Enabled.ValueBool() {
+		return false, nil
 	}
-	rules, err := parseDlpRules(existing.Rules)
+	if !dlpRulesAllMetadata(existing.Rules) {
+		return false, nil
+	}
+	return r.hasMetadataPolicy(ctx, existing.McpServerID)
+}
+
+// dlpRulesAllMetadata reports whether stored rules parse and hold no field
+// rules.
+func dlpRulesAllMetadata(stored json.RawMessage) bool {
+	rules, err := parseDlpRules(stored)
 	if err != nil {
 		return false
 	}
-	if field, _ := splitDlpRules(rules); len(field) > 0 {
-		return false
-	}
-	return r.hasMetadataPolicy(ctx, existing.McpServerID)
+	field, _ := splitDlpRules(rules)
+	return len(field) == 0
 }
 
 // adopt writes the plan onto an existing policy canAdopt accepted, keeping its
@@ -512,6 +542,10 @@ func (r *dlpFieldControlPolicyResource) adopt(ctx context.Context, existing *dlp
 	var policy dlpFieldControlPolicyResponse
 	if err := doJSON(ctx, r.client, http.MethodPut, dlpAPIPrefix+"/field-control-policies/"+existing.ID, body, &policy); err != nil {
 		addDlpFieldControlPolicyAPIError(&resp.Diagnostics, "take over the field control policy", err)
+		return
+	}
+	if policy.ID == "" {
+		resp.Diagnostics.AddError("Malformed Data Protection API response", "Update returned no policy id.")
 		return
 	}
 	state := applyDlpFieldControlPolicyResponse(&policy, plan)
