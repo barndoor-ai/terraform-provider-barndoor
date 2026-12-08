@@ -5,6 +5,7 @@ subcategory: ""
 description: |-
   Manages the Data Protection (DLP) field control policy of one MCP server: per-tool rules that pass, redact, or block specific fields of tool output payloads.
   The platform keeps at most one field control policy per MCP server and organization. Creating this resource fails when a policy already exists for the server — terraform import it instead of recreating it, so out-of-band rules are not silently overwritten.
+  Metadata rules (rules with tool = "*" and at least one when condition) are managed here only when rules lists at least one. Otherwise this resource leaves the server's metadata rules as they are, so they can be managed with barndoor_dlp_metadata_policy instead. Don't list metadata rules here for a server that has a barndoor_dlp_metadata_policy: the two resources would overwrite each other's rules.
 ---
 
 # barndoor_dlp_field_control_policy (Resource)
@@ -12,6 +13,8 @@ description: |-
 Manages the Data Protection (DLP) field control policy of one MCP server: per-tool rules that pass, redact, or block specific fields of tool **output** payloads.
 
 The platform keeps at most one field control policy per MCP server and organization. Creating this resource fails when a policy already exists for the server — `terraform import` it instead of recreating it, so out-of-band rules are not silently overwritten.
+
+Metadata rules (rules with `tool = "*"` and at least one `when` condition) are managed here only when `rules` lists at least one. Otherwise this resource leaves the server's metadata rules as they are, so they can be managed with `barndoor_dlp_metadata_policy` instead. Don't list metadata rules here for a server that has a `barndoor_dlp_metadata_policy`: the two resources would overwrite each other's rules.
 
 ## Example Usage
 
@@ -99,12 +102,15 @@ resource "barndoor_dlp_field_control_policy" "support_guard" {
 - `enabled` (Boolean) Whether the policy is enforced. Defaults to `true`.
 - `rules` (String) Field control rules as a JSON array (`jsonencode([...])`). Each rule is an object with `tool` (tool name), `direction` (only `"output"` is supported), optional `fields` (`[{path, action}]` with `action` of `pass`/`redact`/`block`), optional `when` predicates (`[{path, eq, action, scope}]`), optional `principals` (`[{type: GROUP|ROLE, id}]`), optional `agent_scope` and `principal_scope` (`{mode: ALL|SELECTED|EXCEPT, agent_ids: [...]}` for `agent_scope`; `{mode: ALL|SELECTED|EXCEPT}` for `principal_scope`, next to `principals`) to restrict a rule to, or exempt, specific agents or principals, and an optional `default_action` (`pass`/`block`). Omitting `agent_scope` or `principal_scope` keeps the pre-existing behavior. The API validates the shape and rejects malformed rules with a 409. Omit for an empty rule set.
 
+Don't set `rule_id`: the platform gives each rule an id, reported in `rule_ids`, and the provider sends it back on every update, so an edited rule keeps its id. When `rules` lists no metadata rule (`tool = "*"` with a `when` condition), the server's metadata rules are left as they are and don't show here.
+
 ### Read-Only
 
 - `created_at` (String) When the policy was created (RFC 3339).
 - `created_by` (String) Subject that created the policy (empty when the platform could not attribute it).
 - `id` (String) Policy UUID assigned by the API; also the `terraform import` key.
 - `org_id` (String) Organization the policy belongs to, resolved from the provider credential's token claims.
+- `rule_ids` (List of String) The platform's id for each rule in `rules`, in the same order. An entry is null when the organization's rules don't carry ids yet.
 - `updated_at` (String) When the policy was last updated (RFC 3339).
 - `updated_by` (String) Subject that last updated the policy.
 - `version` (Number) Server-managed revision counter: starts at 1 and increments on every content change.

@@ -70,7 +70,7 @@ func TestBuildDlpFieldControlPolicyUpdateRequest_ExplicitClears(t *testing.T) {
 		Enabled: types.BoolValue(true),
 		Rules:   jsontypes.NewNormalizedNull(),
 	}
-	body, err := buildDlpFieldControlPolicyUpdateRequest(plan)
+	body, err := buildDlpFieldControlPolicyUpdateRequest(plan, nil)
 	if err != nil {
 		t.Fatalf("buildDlpFieldControlPolicyUpdateRequest: %v", err)
 	}
@@ -396,6 +396,220 @@ func TestDlpFieldControlPolicyResource_malformedRuleIs409(t *testing.T) {
 `),
 				// \s+ because the CLI hard-wraps the diagnostic text.
 				ExpectError: regexp.MustCompile(`field control rule 0 must\s+specify\s+tool`),
+			},
+		},
+	})
+}
+
+// --- rule ids and metadata rules -----------------------------------------------------
+
+func TestDlpFieldControlPolicyResource_ruleIDsKeptOnEdit(t *testing.T) {
+	fake := setupDlpTest(t)
+	const name = "barndoor_dlp_field_control_policy.test"
+	lastPut := func() json.RawMessage {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		return fake.lastFieldPolicyPutRules
+	}
+
+	var ruleID string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             checkAllDlpFieldControlPoliciesDeleted(fake),
+		Steps: []resource.TestStep{
+			{
+				// The plan after this apply must be empty although the API
+				// returns each rule with its rule_id.
+				Config: fieldPolicyConfig("srv-crm", "tf-dlp-ids", fieldPolicyRules),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "rule_ids.#", "1"),
+					resource.TestMatchResourceAttr(name, "rule_ids.0", fakeLowerUUID),
+					resource.TestCheckResourceAttrWith(name, "rules", func(v string) error {
+						if regexp.MustCompile(`rule_id`).MatchString(v) {
+							return fmt.Errorf("rules in state carry rule_id: %s", v)
+						}
+						return nil
+					}),
+					captureAttr(name, "rule_ids.0", &ruleID),
+				),
+			},
+			{
+				// Edit the rule in place and add one: the edit keeps its id.
+				Config: fieldPolicyConfig("srv-crm", "tf-dlp-ids", `
+  rules = jsonencode([
+    {
+      tool      = "search_contacts"
+      direction = "output"
+      fields    = [{ path = "records.email", action = "block" }]
+    },
+    {
+      tool      = "export_ledger"
+      direction = "output"
+      fields    = [{ path = "entries.account_number", action = "redact" }]
+    },
+  ])
+`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "rule_ids.#", "2"),
+					checkAttrEquals(name, "rule_ids.0", &ruleID),
+					checkLastPutRuleIDs(lastPut, &ruleID, nil),
+				),
+			},
+			{
+				ResourceName:      name,
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+		},
+	})
+}
+
+const fieldPolicyMetadataRule = `{"tool":"*","direction":"output","when":[{"path":"@mcp.drive.file.labels","eq":"Secret","action":"redact","scope":"field"}]}`
+
+func TestDlpFieldControlPolicyResource_leavesMetadataRulesAlone(t *testing.T) {
+	fake := setupDlpTest(t)
+	const name = "barndoor_dlp_field_control_policy.test"
+
+	var policyID string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fieldPolicyConfig("srv-drive", "tf-dlp-field-only", fieldPolicyRules),
+				Check:  captureAttr(name, "id", &policyID),
+			},
+			{
+				// A metadata rule added outside this resource is not drift.
+				PreConfig: func() { fake.seedMetadataRule(t, "srv-drive", fieldPolicyMetadataRule) },
+				Config:    fieldPolicyConfig("srv-drive", "tf-dlp-field-only", fieldPolicyRules),
+				PlanOnly:  true,
+			},
+			{
+				// An update to the field rules sends the metadata rule back
+				// unchanged, id included.
+				Config: fieldPolicyConfig("srv-drive", "tf-dlp-field-only-renamed", fieldPolicyRules),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "rule_ids.#", "1"),
+					func(*terraform.State) error {
+						_, metadata := fake.storedRules(t, "srv-drive")
+						if len(metadata) != 1 || fakeRuleID(metadata[0]) == "" {
+							return fmt.Errorf("metadata rule not kept: %v", metadata)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// Imported, the policy shows only its field rules too.
+				ResourceName:      name,
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+		},
+	})
+}
+
+func TestDlpFieldControlPolicyResource_managesListedMetadataRules(t *testing.T) {
+	fake := setupDlpTest(t)
+	const name = "barndoor_dlp_field_control_policy.test"
+	withMetadata := func(eq string) string {
+		return fmt.Sprintf(`
+  rules = jsonencode([
+    {
+      tool      = "search_contacts"
+      direction = "output"
+      fields    = [{ path = "records.email", action = "redact" }]
+    },
+    {
+      tool      = "*"
+      direction = "output"
+      when      = [{ path = "@mcp.drive.file.labels", eq = %q, action = "redact", scope = "field" }]
+    },
+  ])
+`, eq)
+	}
+
+	var metaID string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				// Listing a metadata rule keeps the pre-existing behavior: the
+				// resource manages every rule of the policy.
+				Config: fieldPolicyConfig("srv-mixed", "tf-dlp-mixed", withMetadata("Secret")),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "rule_ids.#", "2"),
+					captureAttr(name, "rule_ids.1", &metaID),
+				),
+			},
+			{
+				Config: fieldPolicyConfig("srv-mixed", "tf-dlp-mixed", withMetadata("Restricted")),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					checkAttrEquals(name, "rule_ids.1", &metaID),
+					resource.TestMatchResourceAttr(name, "rules", regexp.MustCompile(`Restricted`)),
+				),
+			},
+			{
+				// Dropping the last metadata rule hands metadata rules over:
+				// the apply keeps it on the server (with a warning).
+				Config: fieldPolicyConfig("srv-mixed", "tf-dlp-mixed", fieldPolicyRules),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "rule_ids.#", "1"),
+					func(*terraform.State) error {
+						_, metadata := fake.storedRules(t, "srv-mixed")
+						if len(metadata) != 1 || fakeRuleID(metadata[0]) != metaID {
+							return fmt.Errorf("metadata rule not kept with id %s: %v", metaID, metadata)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config:   fieldPolicyConfig("srv-mixed", "tf-dlp-mixed", fieldPolicyRules),
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+func TestDlpFieldControlPolicyResource_ruleIDsHidden(t *testing.T) {
+	fake := setupDlpTest(t)
+	fake.setRuleIDsHidden(true)
+	const name = "barndoor_dlp_field_control_policy.test"
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				// An organization without rule ids: one null entry per rule,
+				// and an empty plan after apply.
+				Config: fieldPolicyConfig("srv-crm", "tf-dlp-no-ids", fieldPolicyRules),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(name, "rule_ids.#", "1"),
+					resource.TestCheckNoResourceAttr(name, "rule_ids.0"),
+				),
+			},
+			{
+				Config: fieldPolicyConfig("srv-crm", "tf-dlp-no-ids-renamed", fieldPolicyRules),
+				Check:  resource.TestCheckResourceAttr(name, "name", "tf-dlp-no-ids-renamed"),
+			},
+		},
+	})
+}
+
+func TestDlpFieldControlPolicyResource_ruleIDInConfigFailsAtPlanTime(t *testing.T) {
+	setupDlpTest(t)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fieldPolicyConfig("srv-crm", "tf-dlp-rule-id", `
+  rules = jsonencode([
+    { tool = "search", direction = "output", rule_id = "pii-1" },
+  ])
+`),
+				ExpectError: regexp.MustCompile(`Rule 0 sets\s+.rule_id.`),
 			},
 		},
 	})

@@ -29,6 +29,7 @@ var (
 	_ resource.ResourceWithConfigure      = &dlpFieldControlPolicyResource{}
 	_ resource.ResourceWithValidateConfig = &dlpFieldControlPolicyResource{}
 	_ resource.ResourceWithImportState    = &dlpFieldControlPolicyResource{}
+	_ resource.ResourceWithModifyPlan     = &dlpFieldControlPolicyResource{}
 )
 
 // NewDlpFieldControlPolicyResource returns a new barndoor_dlp_field_control_policy resource.
@@ -58,6 +59,7 @@ type dlpFieldControlPolicyResourceModel struct {
 	Name        types.String         `tfsdk:"name"`
 	Enabled     types.Bool           `tfsdk:"enabled"`
 	Rules       jsontypes.Normalized `tfsdk:"rules"`
+	RuleIDs     types.List           `tfsdk:"rule_ids"`
 	Version     types.Int64          `tfsdk:"version"`
 	CreatedBy   types.String         `tfsdk:"created_by"`
 	UpdatedBy   types.String         `tfsdk:"updated_by"`
@@ -75,7 +77,12 @@ func (r *dlpFieldControlPolicyResource) Schema(_ context.Context, _ resource.Sch
 			"per-tool rules that pass, redact, or block specific fields of tool **output** payloads.\n\n" +
 			"The platform keeps at most one field control policy per MCP server and organization. Creating " +
 			"this resource fails when a policy already exists for the server — `terraform import` it " +
-			"instead of recreating it, so out-of-band rules are not silently overwritten.",
+			"instead of recreating it, so out-of-band rules are not silently overwritten.\n\n" +
+			"Metadata rules (rules with `tool = \"*\"` and at least one `when` condition) are managed here only " +
+			"when `rules` lists at least one. Otherwise this resource leaves the server's metadata rules as they " +
+			"are, so they can be managed with `barndoor_dlp_metadata_policy` instead. Don't list metadata rules " +
+			"here for a server that has a `barndoor_dlp_metadata_policy`: the two resources would overwrite each " +
+			"other's rules.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Policy UUID assigned by the API; also the `terraform import` key.",
@@ -127,9 +134,19 @@ func (r *dlpFieldControlPolicyResource) Schema(_ context.Context, _ resource.Sch
 					"to, or exempt, specific agents or principals, and an optional `default_action` " +
 					"(`pass`/`block`). Omitting `agent_scope` or `principal_scope` keeps the pre-existing " +
 					"behavior. The API validates the shape and rejects malformed rules with a 409. Omit " +
-					"for an empty rule set.",
+					"for an empty rule set.\n\n" +
+					"Don't set `rule_id`: the platform gives each rule an id, reported in `rule_ids`, and the " +
+					"provider sends it back on every update, so an edited rule keeps its id. When `rules` lists " +
+					"no metadata rule (`tool = \"*\"` with a `when` condition), the server's metadata rules are " +
+					"left as they are and don't show here.",
 				Optional:   true,
 				CustomType: jsontypes.NormalizedType{},
+			},
+			"rule_ids": schema.ListAttribute{
+				MarkdownDescription: "The platform's id for each rule in `rules`, in the same order. An entry " +
+					"is null when the organization's rules don't carry ids yet.",
+				ElementType: types.StringType,
+				Computed:    true,
 			},
 			"version": schema.Int64Attribute{
 				MarkdownDescription: "Server-managed revision counter: starts at 1 and increments on every " +
@@ -192,6 +209,42 @@ func (r *dlpFieldControlPolicyResource) ValidateConfig(ctx context.Context, req 
 	}
 
 	validateJSONArray(cfg.Rules, path.Root("rules"), &resp.Diagnostics)
+	if rules, ok := knownDlpRules(cfg.Rules); ok {
+		validateNoDlpRuleIDs(rules, path.Root("rules"), &resp.Diagnostics)
+	}
+}
+
+// ModifyPlan warns when the plan drops the last metadata rule from `rules`:
+// from then on the resource leaves the server's metadata rules alone, so the
+// apply keeps them rather than deleting them.
+func (r *dlpFieldControlPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var state, plan dlpFieldControlPolicyResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || plan.Rules.IsUnknown() {
+		return
+	}
+	if dlpRulesListMetadata(state.Rules) && !dlpRulesListMetadata(plan.Rules) {
+		resp.Diagnostics.AddAttributeWarning(path.Root("rules"), "Metadata rules are kept",
+			"`rules` no longer lists a metadata rule (`tool = \"*\"` with a `when` condition), so this resource "+
+				"stops managing the server's metadata rules: the apply keeps them on the server instead of deleting "+
+				"them. Manage them with `barndoor_dlp_metadata_policy` (import the server's metadata policy), or "+
+				"delete them there.")
+	}
+}
+
+// dlpRulesListMetadata reports whether a rules value lists a metadata rule,
+// which makes the field control resource manage the server's metadata rules.
+func dlpRulesListMetadata(v jsontypes.Normalized) bool {
+	rules, ok := knownDlpRules(v)
+	if !ok {
+		return false
+	}
+	_, metadata := splitDlpRules(rules)
+	return len(metadata) > 0
 }
 
 // validateJSONArray adds a diagnostic when v holds known JSON that is not an
@@ -307,15 +360,23 @@ func (r *dlpFieldControlPolicyResource) Update(ctx context.Context, req resource
 		return
 	}
 
-	body, err := buildDlpFieldControlPolicyUpdateRequest(&plan)
+	// Read the stored rules first: kept rules go back with their ids, and
+	// metadata rules this resource doesn't manage go back as they are.
+	policyPath := dlpAPIPrefix + "/field-control-policies/" + plan.ID.ValueString()
+	var stored dlpFieldControlPolicyResponse
+	if err := doJSON(ctx, r.client, http.MethodGet, policyPath, nil, &stored); err != nil {
+		addDlpFieldControlPolicyAPIError(&resp.Diagnostics, "read the field control policy before updating it", err)
+		return
+	}
+
+	body, err := buildDlpFieldControlPolicyUpdateRequest(&plan, stored.Rules)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid field control policy configuration", err.Error())
 		return
 	}
 
 	var policy dlpFieldControlPolicyResponse
-	if err := doJSON(ctx, r.client, http.MethodPut,
-		dlpAPIPrefix+"/field-control-policies/"+plan.ID.ValueString(), body, &policy); err != nil {
+	if err := doJSON(ctx, r.client, http.MethodPut, policyPath, body, &policy); err != nil {
 		addDlpFieldControlPolicyAPIError(&resp.Diagnostics, "update the field control policy", err)
 		return
 	}
@@ -477,31 +538,78 @@ func buildDlpFieldControlPolicyUpsertRequest(plan *dlpFieldControlPolicyResource
 
 // buildDlpFieldControlPolicyUpdateRequest converts the planned model to the
 // update body, carrying the full desired state (see the request type's doc
-// comment for the convergence contract).
-func buildDlpFieldControlPolicyUpdateRequest(plan *dlpFieldControlPolicyResourceModel) (*dlpFieldControlPolicyUpdateRequest, error) {
-	rules, err := dlpPlannedRules(plan.Rules)
+// comment for the convergence contract). stored is the policy's rules as the
+// API holds them now:
+//
+//   - planned rules take the ids of the stored rules of the same kind
+//     (assignDlpRuleIDs), so rules that survive the change keep their ids;
+//   - when the plan lists no metadata rule, the stored metadata rules are sent
+//     back unchanged after the planned rules, since this resource doesn't
+//     manage them then.
+func buildDlpFieldControlPolicyUpdateRequest(plan *dlpFieldControlPolicyResourceModel, stored json.RawMessage) (*dlpFieldControlPolicyUpdateRequest, error) {
+	raw, err := dlpPlannedRules(plan.Rules)
 	if err != nil {
 		return nil, err
+	}
+	planned, err := parseDlpRules(raw)
+	if err != nil {
+		return nil, err
+	}
+	storedRules, err := parseDlpRules(stored)
+	if err != nil {
+		// A stored value that isn't a rules array has nothing to keep.
+		storedRules = nil
+	}
+	plannedField, plannedMetadata := splitDlpRules(planned)
+	storedField, storedMetadata := splitDlpRules(storedRules)
+	field := assignDlpRuleIDs(plannedField, storedField)
+
+	var rules []dlpRule
+	if len(plannedMetadata) == 0 {
+		rules = append(field, storedMetadata...)
+	} else {
+		// Both kinds are managed: keep the configured order.
+		metadata := assignDlpRuleIDs(plannedMetadata, storedMetadata)
+		rules = make([]dlpRule, 0, len(planned))
+		for _, r := range planned {
+			if isDlpMetadataRule(r) {
+				rules, metadata = append(rules, metadata[0]), metadata[1:]
+			} else {
+				rules, field = append(rules, field[0]), field[1:]
+			}
+		}
 	}
 	return &dlpFieldControlPolicyUpdateRequest{
 		Name:    plan.Name.ValueString(),
 		Enabled: plan.Enabled.ValueBool(),
-		Rules:   rules,
+		Rules:   marshalDlpRules(rules),
 	}, nil
 }
 
 // applyDlpFieldControlPolicyResponse maps the server's view onto a state
 // model. prior is the plan (Create/Update) or previous state (Read), used to
 // settle an empty rules array back to null when the configuration said
-// nothing.
+// nothing, and to tell whether this resource manages the server's metadata
+// rules: only when prior lists one. Otherwise they are left out of state.
+// Rule ids move from `rules` to `rule_ids`.
 func applyDlpFieldControlPolicyResponse(policy *dlpFieldControlPolicyResponse, prior *dlpFieldControlPolicyResourceModel) dlpFieldControlPolicyResourceModel {
+	rules, ruleIDs := policy.Rules, types.ListValueMust(types.StringType, nil)
+	if parsed, err := parseDlpRules(policy.Rules); err == nil {
+		if !dlpRulesListMetadata(prior.Rules) {
+			parsed, _ = splitDlpRules(parsed)
+		}
+		var ids []string
+		parsed, ids = stripDlpRuleIDs(parsed)
+		rules, ruleIDs = marshalDlpRules(parsed), dlpRuleIDsValue(ids)
+	}
 	return dlpFieldControlPolicyResourceModel{
 		ID:          types.StringValue(policy.ID),
 		OrgID:       types.StringValue(policy.OrgID),
 		McpServerID: types.StringValue(policy.McpServerID),
 		Name:        types.StringValue(policy.Name),
 		Enabled:     types.BoolValue(policy.Enabled),
-		Rules:       normalizedFromRules(policy.Rules, prior.Rules),
+		Rules:       normalizedFromRules(rules, prior.Rules),
+		RuleIDs:     ruleIDs,
 		Version:     types.Int64Value(policy.Version),
 		CreatedBy:   types.StringValue(policy.CreatedBy),
 		UpdatedBy:   types.StringValue(policy.UpdatedBy),

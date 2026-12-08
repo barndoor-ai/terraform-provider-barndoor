@@ -5,18 +5,25 @@
 FEATURES:
 
 * **New Resource:** `barndoor_llm_api_key_lifetime_role_override` overrides the API key lifetime default for users with one IdP role (a role synced from the identity provider, the same kind Model Access matches, not the platform admin role). Role overrides count alongside group overrides: a user covered by several gets the strictest, and a user override still wins over both. An override with no limits exempts the role. Changing `role_name` forces a new override; import is by id. Rejects `fixed_lifetime` without `max_lifetime_days` at plan time. Requires a platform that serves role overrides (API version 2.39.0 or later).
+* **New Resource:** `barndoor_dlp_metadata_policy` manages an MCP server's Data Protection metadata policy: an optional `name` and ordered metadata `rules` (JSON, each with `tool = "*"` and at least one `when` condition) that act on connector signals such as a Google Drive label or a Slack channel. A server has at most one; creating one for a server that already has one fails and names the id to import. Rules other than metadata rules, more than 50 rules, and a `rule_id` are rejected at plan time. Read-only `rule_ids` lists each rule's id, and an update sends ids back so an edited rule keeps its id. Import is by id. The metadata policy API must be enabled for the organization; until it is, the API refuses every request with a 409 and the provider says so. Requires platform v2.59.0 or later.
 
 ENHANCEMENTS:
 
 * resource/`barndoor_dlp_mcp_policy` and `barndoor_dlp_mcp_baseline_policy`: new `status` and `version` attributes (read-only on `barndoor_dlp_mcp_baseline_policy`; `status` is settable on `barndoor_dlp_mcp_policy`, see below). `status` is the policy's lifecycle state (`ACTIVE`, `DRAFT` or `INACTIVE`); `version` is its revision number, null until its first recorded change.
 * resource/`barndoor_dlp_mcp_policy`: `status` can now be set to `DRAFT`, `ACTIVE` or `INACTIVE`. Only an `ACTIVE` policy governs traffic; a `DRAFT` or `INACTIVE` policy owns no servers. A new policy is created `ACTIVE` unless `status = "DRAFT"` is set (`INACTIVE` can't be a create-time value, so create the policy `ACTIVE` first). When `status` is unset, Terraform leaves it alone, and a status changed in the app is not reverted. Changing the status sends it on its own request, after the other edits when activating and before them when deactivating. `mcp_server_ids` may now be `[]` when `status` is `DRAFT` or `INACTIVE`; an `ACTIVE` policy, including one with `status` unset, still needs at least one server, which is now checked at plan time. Setting `status` needs policy lifecycle to be enabled for the organization; `status = "ACTIVE"` is not sent on create, so it keeps working without it. A policy whose status is not `ACTIVE` raises a warning when `status` is unset.
 * resource/`barndoor_dlp_mcp_policy`: the docs now say that destroying a policy archives it, which frees its name and servers for reuse.
+* resource/`barndoor_dlp_field_control_policy`: metadata rules (`tool = "*"` with a `when` condition) are managed only when `rules` lists at least one, as before. When it lists none, the resource leaves the server's metadata rules on the server and out of state, so `barndoor_dlp_metadata_policy` can manage them without the two overwriting each other. Requires platform v2.59.0 or later.
 
 BUG FIXES:
 
+* resource/`barndoor_dlp_field_control_policy`: for organizations whose rules carry a platform-made `rule_id`, every apply failed with "Provider produced inconsistent result". Ids are kept out of `rules` and listed, in order, in the new read-only `rule_ids`; an update sends each kept rule's id back, so an edited rule keeps its id. A `rule_id` set in `rules` is rejected at plan time. Requires platform v2.59.0 or later.
 * resource/`barndoor_dlp_mcp_policy` and `barndoor_dlp_mcp_baseline_policy`: a rule `label` with leading or trailing whitespace, or only whitespace, is rejected at plan time. The API trims it, so it used to fail with "Provider produced inconsistent result".
 * resource/`barndoor_dlp_mcp_policy`: a policy that was archived outside Terraform is dropped from state and recreated on the next apply, whether the API reports it as not found or as archived.
 * resource/`barndoor_dlp_mcp_policy`: updating a policy that was archived or deleted since the last refresh now says so and asks you to run `terraform plan` again, as does a policy whose status changed between plan and apply. A 409 `policy_archived` or `policies_v2_not_enabled` is reported as such instead of as a name conflict.
+
+NOTES:
+
+* resource/`barndoor_dlp_field_control_policy`: removing the last metadata rule from `rules` no longer deletes it; the apply keeps it on the server and warns. Delete it with `barndoor_dlp_metadata_policy`, or in the app.
 
 ## 0.12.0 (2026-11-13)
 
