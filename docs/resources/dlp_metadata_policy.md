@@ -6,7 +6,7 @@ description: |-
   Manages the Data Protection (DLP) metadata policy of one MCP server: ordered rules that act on connector signals, such as a Google Drive label or a Slack channel, rather than on a tool's fields.
   An MCP server has at most one metadata policy. Creating this resource fails when the server already has one; terraform import it instead.
   The platform also lists these rules in the server's field control policy. barndoor_dlp_field_control_policy leaves them alone as long as its own rules list no metadata rule, so manage a server's field rules there and its metadata rules here. When both resources cover one server, set this resource's mcp_server_id from the field control policy's: that creates the field control policy first and keeps the two from updating the server's rules at the same time.
-  Destroying this resource removes the server's metadata rules and name. Its field rules stay, but the platform deletes a field control policy left with no rule, so a barndoor_dlp_field_control_policy with no rules for the same server is planned for re-creation afterwards.
+  Destroying this resource removes the server's metadata rules, name and unlisted-table override. Its field rules stay, but the platform deletes a field control policy left with no rule, so a barndoor_dlp_field_control_policy with no rules for the same server is planned for re-creation afterwards.
   The metadata policy API must be enabled for the organization; until it is, the API refuses every request with a 409, and metadata rules are managed in barndoor_dlp_field_control_policy's rules.
 ---
 
@@ -18,7 +18,7 @@ An MCP server has at most one metadata policy. Creating this resource fails when
 
 The platform also lists these rules in the server's field control policy. `barndoor_dlp_field_control_policy` leaves them alone as long as its own `rules` list no metadata rule, so manage a server's field rules there and its metadata rules here. When both resources cover one server, set this resource's `mcp_server_id` from the field control policy's: that creates the field control policy first and keeps the two from updating the server's rules at the same time.
 
-Destroying this resource removes the server's metadata rules and name. Its field rules stay, but the platform deletes a field control policy left with no rule, so a `barndoor_dlp_field_control_policy` with no `rules` for the same server is planned for re-creation afterwards.
+Destroying this resource removes the server's metadata rules, name and unlisted-table override. Its field rules stay, but the platform deletes a field control policy left with no rule, so a `barndoor_dlp_field_control_policy` with no `rules` for the same server is planned for re-creation afterwards.
 
 The metadata policy API must be enabled for the organization; until it is, the API refuses every request with a 409, and metadata rules are managed in `barndoor_dlp_field_control_policy`'s `rules`.
 

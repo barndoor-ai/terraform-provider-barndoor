@@ -97,7 +97,8 @@ func (r *dlpMetadataPolicyResource) Schema(_ context.Context, _ resource.SchemaR
 			"rule, so manage a server's field rules there and its metadata rules here. When both resources cover " +
 			"one server, set this resource's `mcp_server_id` from the field control policy's: that creates the " +
 			"field control policy first and keeps the two from updating the server's rules at the same time.\n\n" +
-			"Destroying this resource removes the server's metadata rules and name. Its field rules stay, but the " +
+			"Destroying this resource removes the server's metadata rules, name and unlisted-table override. Its " +
+			"field rules stay, but the " +
 			"platform deletes a field control policy left with no rule, so a `barndoor_dlp_field_control_policy` " +
 			"with no `rules` for the same server is planned for re-creation afterwards.\n\n" +
 			"The metadata policy API must be enabled for the organization; until it is, the API refuses every " +
@@ -251,11 +252,6 @@ func (r *dlpMetadataPolicyResource) ValidateConfig(ctx context.Context, req reso
 		}
 	}
 	validateNoDlpRuleIDs(rules, p, &resp.Diagnostics)
-	if len(rules) == 0 && cfg.Name.IsNull() {
-		resp.Diagnostics.AddAttributeError(p, "Empty metadata policy",
-			"A metadata policy needs at least one rule or a `name`. To remove the server's metadata rules, "+
-				"destroy this resource instead.")
-	}
 }
 
 func (r *dlpMetadataPolicyResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {

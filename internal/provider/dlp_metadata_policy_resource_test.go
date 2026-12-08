@@ -285,7 +285,7 @@ func TestDlpMetadataPolicyResource_existingPolicyBlocksCreate(t *testing.T) {
 
 func TestDlpMetadataPolicyResource_notEnabledForOrganization(t *testing.T) {
 	fake := setupDlpTest(t)
-	fake.setRuleIDsHidden(true)
+	fake.hideRuleIDs()
 
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -319,10 +319,6 @@ func TestDlpMetadataPolicyResource_planTimeChecks(t *testing.T) {
       when    = [{ path = "channel", in = ["shared"], action = "block", scope = "payload" }]
     }`),
 				ExpectError: regexp.MustCompile(`Rule 0 sets\s+.rule_id.`),
-			},
-			{
-				Config:      metadataPolicyConfig("srv-drive", ""),
-				ExpectError: regexp.MustCompile(`Empty metadata policy`),
 			},
 			{
 				Config: `
@@ -505,6 +501,100 @@ resource "barndoor_dlp_field_control_policy" "test" {
 						return nil
 					},
 				),
+			},
+		},
+	})
+}
+
+// fieldAndMetadataConfig is a field control policy plus a metadata policy on
+// srv-drive, the metadata policy taking mcp_server_id from the field control
+// policy as the docs advise.
+func fieldAndMetadataConfig(metadataExtra string, metadataRules ...string) string {
+	cfg := `
+resource "barndoor_dlp_field_control_policy" "test" {
+  mcp_server_id = "srv-drive"
+  name          = "Drive field controls"
+  rules = jsonencode([
+    { tool = "files_list", direction = "output", fields = [{ path = "files.owner_email", action = "redact" }] },
+  ])
+}
+`
+	return cfg + strings.Replace(metadataPolicyConfig("srv-drive", metadataExtra, metadataRules...),
+		`"srv-drive"`, "barndoor_dlp_field_control_policy.test.mcp_server_id", 1)
+}
+
+// A metadata policy with only a name survives the field control policy's
+// destroy too.
+func TestDlpMetadataPolicyResource_fieldControlDestroyKeepsNamedOnlyPolicy(t *testing.T) {
+	fake := setupDlpTest(t)
+	const metaName = "barndoor_dlp_metadata_policy.test"
+	extra := `  name = "Named only"`
+
+	var policyID string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             checkAllDlpMetadataPoliciesDeleted(fake),
+		Steps: []resource.TestStep{
+			{
+				Config: fieldAndMetadataConfig(extra),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair(metaName, "mcp_server_id",
+						"barndoor_dlp_field_control_policy.test", "mcp_server_id"),
+					captureAttr(metaName, "id", &policyID),
+				),
+			},
+			{
+				// The plan after this apply must be empty.
+				Config: metadataPolicyConfig("srv-drive", extra),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					checkAttrEquals(metaName, "id", &policyID),
+					resource.TestCheckResourceAttr(metaName, "name", "Named only"),
+				),
+			},
+		},
+	})
+}
+
+// Replacing the field control policy (taint, -replace) keeps the server's
+// metadata policy: destroy leaves the policy to it, and create takes the
+// policy back.
+func TestDlpMetadataPolicyResource_fieldControlReplaceKeepsMetadataPolicy(t *testing.T) {
+	fake := setupDlpTest(t)
+	const fieldName = "barndoor_dlp_field_control_policy.test"
+	const metaName = "barndoor_dlp_metadata_policy.test"
+	config := fieldAndMetadataConfig("", metadataDriveRule)
+
+	var metaRuleID, fieldPolicyID string
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             checkAllDlpMetadataPoliciesDeleted(fake),
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					captureAttr(metaName, "rule_ids.0", &metaRuleID),
+					captureAttr(fieldName, "id", &fieldPolicyID),
+				),
+			},
+			{
+				Taint:  []string{fieldName},
+				Config: config,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					checkAttrEquals(fieldName, "id", &fieldPolicyID),
+					resource.TestCheckResourceAttr(fieldName, "rule_ids.#", "1"),
+					checkAttrEquals(metaName, "rule_ids.0", &metaRuleID),
+					func(*terraform.State) error {
+						field, metadata := fake.storedRules(t, "srv-drive")
+						if len(field) != 1 || len(metadata) != 1 || fakeRuleID(metadata[0]) != metaRuleID {
+							return fmt.Errorf("stored field %v, metadata %v", field, metadata)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config:   config,
+				PlanOnly: true,
 			},
 		},
 	})

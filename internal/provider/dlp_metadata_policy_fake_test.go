@@ -489,10 +489,11 @@ func (f *fakeDlpServer) storedRules(t *testing.T, mcpServerID string) (field, me
 	return fakeSplitRules(row.Rules)
 }
 
-func (f *fakeDlpServer) setRuleIDsHidden(hidden bool) {
+// hideRuleIDs makes the fake an organization without metadata policies.
+func (f *fakeDlpServer) hideRuleIDs() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.ruleIDsHidden = hidden
+	f.ruleIDsHidden = true
 }
 
 // markMetadataPolicyDeleted deletes a metadata policy out-of-band, through

@@ -70,7 +70,7 @@ func TestBuildDlpFieldControlPolicyUpdateRequest_ExplicitClears(t *testing.T) {
 		Enabled: types.BoolValue(true),
 		Rules:   jsontypes.NewNormalizedNull(),
 	}
-	body, err := buildDlpFieldControlPolicyUpdateRequest(plan, nil)
+	body, err := buildDlpFieldControlPolicyUpdateRequest(plan, nil, false)
 	if err != nil {
 		t.Fatalf("buildDlpFieldControlPolicyUpdateRequest: %v", err)
 	}
@@ -572,7 +572,7 @@ func TestDlpFieldControlPolicyResource_managesListedMetadataRules(t *testing.T) 
 
 func TestDlpFieldControlPolicyResource_ruleIDsHidden(t *testing.T) {
 	fake := setupDlpTest(t)
-	fake.setRuleIDsHidden(true)
+	fake.hideRuleIDs()
 	const name = "barndoor_dlp_field_control_policy.test"
 
 	resource.UnitTest(t, resource.TestCase{
@@ -626,7 +626,7 @@ func TestBuildDlpFieldControlPolicyUpdateRequest_KeepsConfiguredOrderAcrossKinds
 		{"tool":"search","direction":"output","fields":[{"path":"a","action":"redact"}],"rule_id":"f"},
 		{"tool":"*","direction":"output","when":[{"path":"@x","eq":"a","action":"block","scope":"payload"}],"rule_id":"m"}
 	]`)
-	body, err := buildDlpFieldControlPolicyUpdateRequest(plan, stored)
+	body, err := buildDlpFieldControlPolicyUpdateRequest(plan, stored, true)
 	if err != nil {
 		t.Fatalf("buildDlpFieldControlPolicyUpdateRequest: %v", err)
 	}
@@ -648,7 +648,7 @@ func TestBuildDlpFieldControlPolicyUpdateRequest_KeepsConfiguredOrderAcrossKinds
 
 func TestDlpFieldControlPolicyResource_ruleIDsHiddenManagesEveryRule(t *testing.T) {
 	fake := setupDlpTest(t)
-	fake.setRuleIDsHidden(true)
+	fake.hideRuleIDs()
 
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -718,6 +718,29 @@ func TestDlpFieldControlPolicyResource_importThenAdoptListedMetadataRules(t *tes
 			{
 				Config:   config,
 				PlanOnly: true,
+			},
+		},
+	})
+}
+
+func TestDlpFieldControlPolicyResource_ruleIDsHiddenDestroyDeletesEveryRule(t *testing.T) {
+	fake := setupDlpTest(t)
+	fake.hideRuleIDs()
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		// Without metadata policies, destroy deletes the whole policy, as
+		// before, even with a metadata rule the configuration doesn't list.
+		CheckDestroy: checkAllDlpFieldControlPoliciesDeleted(fake),
+		Steps: []resource.TestStep{
+			{
+				Config: fieldPolicyConfig("srv-drive", "tf-dlp-no-ids", fieldPolicyRules),
+			},
+			{
+				PreConfig:          func() { fake.seedMetadataRule(t, "srv-drive") },
+				Config:             fieldPolicyConfig("srv-drive", "tf-dlp-no-ids", fieldPolicyRules),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
 			},
 		},
 	})
