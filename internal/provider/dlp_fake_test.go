@@ -166,8 +166,9 @@ type fakeDlpServer struct {
 	// lastMetadataPolicyPutRules records the rules of the last metadata
 	// policy PUT, as sent.
 	lastMetadataPolicyPutRules json.RawMessage
-	// metadataListDown makes GET /metadata-policies answer 500.
-	metadataListDown bool
+	// metadataListStatus, when set, is the status GET /metadata-policies
+	// answers with instead of the list.
+	metadataListStatus int
 }
 
 func newFakeDlpServer() *fakeDlpServer {

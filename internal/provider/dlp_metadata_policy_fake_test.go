@@ -239,8 +239,8 @@ func (f *fakeDlpServer) handleMetadataPolicies(w http.ResponseWriter, r *http.Re
 	}
 
 	id := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/api/dlp/admin/v1/metadata-policies"), "/")
-	if id == "" && r.Method == http.MethodGet && f.metadataListDown {
-		writeJSONMessage(w, http.StatusInternalServerError, "internal error")
+	if id == "" && r.Method == http.MethodGet && f.metadataListStatus != 0 {
+		writeJSONMessage(w, f.metadataListStatus, http.StatusText(f.metadataListStatus))
 		return
 	}
 	switch {
@@ -480,11 +480,12 @@ func (f *fakeDlpServer) seedMetadataRule(t *testing.T, mcpServerID string) {
 	f.syncMetadataPolicy(row)
 }
 
-// setMetadataListDown makes GET /metadata-policies fail (true) or work again.
-func (f *fakeDlpServer) setMetadataListDown(down bool) {
+// setMetadataListStatus makes GET /metadata-policies answer status (0 lists
+// as normal).
+func (f *fakeDlpServer) setMetadataListStatus(status int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.metadataListDown = down
+	f.metadataListStatus = status
 }
 
 // editFieldPolicy changes the server's field control policy out-of-band.

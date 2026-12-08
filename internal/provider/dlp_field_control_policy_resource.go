@@ -320,8 +320,7 @@ func (r *dlpFieldControlPolicyResource) Create(ctx context.Context, req resource
 		if existing.Items[i].McpServerID == mcpServerID {
 			adopt, err := r.canAdopt(ctx, &existing.Items[i], &plan)
 			if err != nil {
-				addDlpFieldControlPolicyAPIError(&resp.Diagnostics,
-					"check whether the server has a metadata policy before creating the field control policy", err)
+				addDlpMetadataProbeError(&resp.Diagnostics, "create", err)
 				return
 			}
 			if adopt {
@@ -449,8 +448,7 @@ func (r *dlpFieldControlPolicyResource) Delete(ctx context.Context, req resource
 		if keep, err = r.hasMetadataPolicy(ctx, state.McpServerID.ValueString()); err != nil {
 			// Unsure, don't delete: a DELETE would take the metadata policy
 			// with it.
-			addDlpFieldControlPolicyAPIError(&resp.Diagnostics,
-				"check whether the server has a metadata policy before deleting the field control policy", err)
+			addDlpMetadataProbeError(&resp.Diagnostics, "delete", err)
 			return
 		}
 	}
@@ -483,7 +481,8 @@ func (r *dlpFieldControlPolicyResource) Delete(ctx context.Context, req resource
 
 // hasMetadataPolicy reports whether the server has a metadata policy. An
 // organization without metadata policies (the API's 409
-// metadata_policies_not_enabled) has none; any other error is returned.
+// metadata_policies_not_enabled) or a platform without the route (404) has
+// none; any other error is returned.
 func (r *dlpFieldControlPolicyResource) hasMetadataPolicy(ctx context.Context, mcpServerID string) (bool, error) {
 	var page struct {
 		Items []struct {
@@ -491,8 +490,8 @@ func (r *dlpFieldControlPolicyResource) hasMetadataPolicy(ctx context.Context, m
 		} `json:"items"`
 	}
 	if err := doJSON(ctx, r.client, http.MethodGet, dlpAPIPrefix+"/metadata-policies", nil, &page); err != nil {
-		if apiErr, ok := asAPIError(err); ok && apiErr.status == http.StatusConflict &&
-			dlpErrorCode(apiErr) == dlpMetadataPoliciesNotEnabledCode {
+		if apiErr, ok := asAPIError(err); ok && (apiErr.status == http.StatusNotFound ||
+			apiErr.status == http.StatusConflict && dlpErrorCode(apiErr) == dlpMetadataPoliciesNotEnabledCode) {
 			return false, nil
 		}
 		return false, err
@@ -565,6 +564,20 @@ func (r *dlpFieldControlPolicyResource) requireClient(diags *diag.Diagnostics) b
 		return false
 	}
 	return true
+}
+
+// addDlpMetadataProbeError reports a failed check for the server's metadata
+// policy, which stops a create or delete that could otherwise overwrite or
+// remove it. verb is "create" or "delete".
+func addDlpMetadataProbeError(diags *diag.Diagnostics, verb string, err error) {
+	detail := err.Error()
+	if apiErr, ok := asAPIError(err); ok {
+		detail = fmt.Sprintf("status %d: %s", apiErr.status, apiErr.displayBody())
+	}
+	diags.AddError("Could not check for a metadata policy",
+		fmt.Sprintf("Listing metadata policies failed, so the field control policy was not %sd: the server's "+
+			"metadata policy shares it, and a %s without that check could remove or overwrite the metadata "+
+			"rules. Try again.\n\n%s", verb, verb, detail))
 }
 
 // addDlpFieldControlPolicyAPIError turns a DLP admin API error into an

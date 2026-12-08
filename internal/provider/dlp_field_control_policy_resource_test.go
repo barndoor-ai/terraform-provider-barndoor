@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"regexp"
 	"testing"
 
@@ -758,16 +759,16 @@ func TestDlpFieldControlPolicyResource_metadataProbeErrorFailsDestroy(t *testing
 		Steps: []resource.TestStep{
 			{Config: fieldPolicyConfig("srv-probe", "tf-dlp-probe", fieldPolicyRules)},
 			{
-				PreConfig:   func() { fake.setMetadataListDown(true) },
+				PreConfig:   func() { fake.setMetadataListStatus(http.StatusInternalServerError) },
 				Config:      `locals {}`,
-				ExpectError: regexp.MustCompile(`(?s)check whether the server has a metadata policy`),
+				ExpectError: regexp.MustCompile(`(?s)Could not check for a metadata policy`),
 			},
 			{
 				PreConfig: func() {
 					if field, _ := fake.storedRules(t, "srv-probe"); len(field) != 1 {
 						t.Fatalf("stored field rules %v after the failed destroy; want the policy kept", field)
 					}
-					fake.setMetadataListDown(false)
+					fake.setMetadataListStatus(0)
 				},
 				Config: `locals {}`,
 			},
@@ -821,10 +822,10 @@ func TestDlpFieldControlPolicyResource_createTakesOverOnlyAnEmptyMatchingPolicy(
 		"metadata probe fails": {
 			setup: func(t *testing.T, fake *fakeDlpServer) {
 				fake.seedMetadataRule(t, "srv-guard")
-				fake.setMetadataListDown(true)
+				fake.setMetadataListStatus(http.StatusInternalServerError)
 			},
 			config: fieldPolicyRules,
-			want:   regexp.MustCompile(`(?s)check whether the server has a metadata policy`),
+			want:   regexp.MustCompile(`(?s)Could not check for a metadata policy`),
 		},
 	}
 	for name, tc := range cases {
@@ -848,4 +849,20 @@ func TestDlpFieldControlPolicyResource_createTakesOverOnlyAnEmptyMatchingPolicy(
 			}
 		})
 	}
+}
+
+// TestDlpFieldControlPolicyResource_destroyWithoutMetadataRoute: a platform
+// without the metadata-policies route (404) has no metadata policies, so
+// destroy deletes the policy.
+func TestDlpFieldControlPolicyResource_destroyWithoutMetadataRoute(t *testing.T) {
+	fake := setupDlpTest(t)
+	fake.setMetadataListStatus(http.StatusNotFound)
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             checkAllDlpFieldControlPoliciesDeleted(fake),
+		Steps: []resource.TestStep{
+			{Config: fieldPolicyConfig("srv-old", "tf-dlp-old", fieldPolicyRules)},
+		},
+	})
 }
