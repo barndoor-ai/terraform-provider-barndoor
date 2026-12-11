@@ -64,6 +64,10 @@ type llmModelMappingResourceModel struct {
 
 	ReasoningEffortSupport types.String `tfsdk:"reasoning_effort_support"`
 
+	ContextWindowOverrideTokens types.Int64  `tfsdk:"context_window_override_tokens"`
+	ContextWindowTokens         types.Int64  `tfsdk:"context_window_tokens"`
+	ContextWindowSource         types.String `tfsdk:"context_window_source"`
+
 	CooldownFailureThreshold types.Int64 `tfsdk:"cooldown_failure_threshold"`
 	CooldownWindowSecs       types.Int64 `tfsdk:"cooldown_window_secs"`
 	CooldownBaseSecs         types.Int64 `tfsdk:"cooldown_base_secs"`
@@ -228,6 +232,39 @@ func (r *llmModelMappingResource) Schema(_ context.Context, _ resource.SchemaReq
 					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
+			"context_window_override_tokens": schema.Int64Attribute{
+				MarkdownDescription: "The model's context window in tokens, declared by an admin (1–10,000,000). It " +
+					"wins over the provider catalog, so it is how a custom model (a self-hosted or customer-named " +
+					"deployment) gets a window. Only for `kind = \"model\"`: every route to the model inherits it. " +
+					"Removing the attribute clears the override, so the window resolves from the catalog again; a " +
+					"value set in the Barndoor app is reverted on the next apply unless it is in the configuration. " +
+					"Requires Barndoor platform v2.63.0 or later.",
+				Optional: true,
+				Validators: []validator.Int64{
+					int64validator.Between(1, llmMaxDeclaredContextWindowTokens),
+				},
+			},
+			"context_window_tokens": schema.Int64Attribute{
+				MarkdownDescription: "The model's resolved context window in tokens, from `context_window_source`. " +
+					"A route reports its model's window. Null when the window is unknown (a custom model with no " +
+					"override, or a model no source knows). Requires Barndoor platform v2.63.0 or later; null on " +
+					"an older platform.",
+				Computed: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+				},
+			},
+			"context_window_source": schema.StringAttribute{
+				MarkdownDescription: "Where `context_window_tokens` came from, in precedence order: `override` " +
+					"(`context_window_override_tokens` on the model's enablement), `catalog` (the provider " +
+					"catalog), or `provider_list` (the provider's public model list). Null exactly when " +
+					"`context_window_tokens` is null. More sources may be added. Requires Barndoor platform " +
+					"v2.63.0 or later.",
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
 			"cooldown_failure_threshold": llmCooldownAttribute(
 				"Upstream failures within `cooldown_window_secs` that cool the route (0–100). Defaults to "+
 					"`10`. `0` disables every cooldown of the shared route (rolling failures, 429 and 529); "+
@@ -283,13 +320,24 @@ func llmCooldownAttribute(description string, lower, upper int64) schema.Int64At
 func (r *llmModelMappingResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var kind, alias, upstream, reasoning types.String
 	var bare types.Bool
+	var contextWindow types.Int64
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("kind"), &kind)...)
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("model_alias"), &alias)...)
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("upstream_model"), &upstream)...)
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("bare_alias"), &bare)...)
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("reasoning_effort_support"), &reasoning)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("context_window_override_tokens"), &contextWindow)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	// So is a declared context window; the platform refuses it on a route too.
+	if _, ok := knownInt64(contextWindow); ok {
+		if k, ok := configuredMappingKind(kind, alias, upstream, bare); ok && k != "model" {
+			resp.Diagnostics.AddAttributeError(path.Root("context_window_override_tokens"),
+				"context_window_override_tokens needs kind = \"model\"",
+				"context_window_override_tokens is set on the model itself (kind = \"model\"), not on a route: "+
+					"every route to the model inherits it. Set it on the model's enablement mapping instead.")
+		}
 	}
 	// reasoning_effort_support is a property of the model, so only its own row
 	// takes it; the platform refuses it on a route with a 400.
@@ -345,9 +393,10 @@ func (r *llmModelMappingResource) ModifyPlan(ctx context.Context, req resource.M
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	var prior *llmModelMappingResourceModel
 	if !req.State.Raw.IsNull() {
-		var prior llmModelMappingResourceModel
-		resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+		prior = &llmModelMappingResourceModel{}
+		resp.Diagnostics.Append(req.State.Get(ctx, prior)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
@@ -361,6 +410,10 @@ func (r *llmModelMappingResource) ModifyPlan(ctx context.Context, req resource.M
 					"remove and recreate the enablement deliberately.")
 			return
 		}
+	}
+	if tokens, source, changed := plannedContextWindow(&plan, prior); changed {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("context_window_tokens"), tokens)...)
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("context_window_source"), source)...)
 	}
 	if plan.CooldownMaxSecs.IsNull() || plan.CooldownMaxSecs.IsUnknown() {
 		return
@@ -430,30 +483,43 @@ func (r *llmModelMappingResource) Create(ctx context.Context, req resource.Creat
 	// A create folding into an existing enablement keeps its stored setting
 	// when the field is omitted, and `auto` is sent as omitted: bring it to
 	// the planned value with the update endpoint, the one that can clear it.
-	if !reasoningEffortMatches(plan.ReasoningEffortSupport, mapping.ReasoningEffortSupport) {
-		r.reconcileReasoningEffort(ctx, &plan, &mapping, &resp.Diagnostics)
+	// The same holds for context_window_override_tokens: a null plan is sent as
+	// omitted, which keeps a stored override.
+	if !reasoningEffortMatches(plan.ReasoningEffortSupport, mapping.ReasoningEffortSupport) ||
+		!contextWindowOverrideMatches(plan.ContextWindowOverrideTokens, mapping.ContextWindowOverrideTokens) {
+		r.reconcileModelFields(ctx, &plan, &mapping, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 	}
 
 	state := applyLlmModelMappingResponse(&mapping, plan.ChangeNote)
+	r.settleContextWindow(ctx, &state, &plan, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-// reconcileReasoningEffort writes the planned reasoning_effort_support with
-// the update endpoint and reports a platform that does not apply it (one that
-// predates the field ignores it). It carries change_note, which the update
+// reconcileModelFields writes the planned reasoning_effort_support and
+// context_window_override_tokens with the update endpoint, the one that can
+// clear them, and reports a platform that does not apply them (one that
+// predates a field ignores it). It carries change_note, which the update
 // endpoint otherwise clears.
-func (r *llmModelMappingResource) reconcileReasoningEffort(ctx context.Context, plan *llmModelMappingResourceModel,
+func (r *llmModelMappingResource) reconcileModelFields(ctx context.Context, plan *llmModelMappingResourceModel,
 	mapping *llmModelMappingResponse, diags *diag.Diagnostics) {
 	body := &llmModelMappingUpdateRequest{
-		ReasoningEffortSupport: reasoningEffortWire(plan.ReasoningEffortSupport),
-		ChangeNote:             stringPtrIfKnown(plan.ChangeNote),
+		ReasoningEffortSupport:      reasoningEffortWire(plan.ReasoningEffortSupport),
+		ContextWindowOverrideTokens: contextWindowOverrideWire(plan.ContextWindowOverrideTokens),
+		ChangeNote:                  stringPtrIfKnown(plan.ChangeNote),
 	}
 	if err := doJSON(ctx, r.client, http.MethodPut,
 		llmGatewayAPIPrefix+"/model-mappings/"+mapping.ID, body, mapping); err != nil {
-		addLlmGatewayAPIError(diags, "LLM model mapping", "set reasoning_effort_support on the LLM model mapping", err)
+		addLlmGatewayAPIError(diags, "LLM model mapping", "set the model's settings on the LLM model mapping", err)
 		return
 	}
 	checkReasoningEffortApplied(plan.ReasoningEffortSupport, mapping, diags)
+	checkContextWindowOverrideApplied(plan.ContextWindowOverrideTokens, mapping, diags)
 }
 
 // checkReasoningEffortApplied turns a platform that silently ignored the field
@@ -520,11 +586,16 @@ func (r *llmModelMappingResource) Update(ctx context.Context, req resource.Updat
 	}
 
 	checkReasoningEffortApplied(plan.ReasoningEffortSupport, &mapping, &resp.Diagnostics)
+	checkContextWindowOverrideApplied(plan.ContextWindowOverrideTokens, &mapping, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
 	newState := applyLlmModelMappingResponse(&mapping, plan.ChangeNote)
+	r.settleContextWindow(ctx, &newState, &plan, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &newState)...)
 }
 
@@ -581,8 +652,11 @@ type llmModelMappingCreateRequest struct {
 	RequestTimeoutSecs    *int32  `json:"request_timeout_secs,omitempty"`
 	// Upsert semantics on create: a value sets it, omitted keeps it. Only
 	// `supported`/`unsupported` are sent; Create reconciles the rest.
-	ReasoningEffortSupport *bool   `json:"reasoning_effort_support,omitempty"`
-	ChangeNote             *string `json:"change_note,omitempty"`
+	ReasoningEffortSupport *bool `json:"reasoning_effort_support,omitempty"`
+	// Upsert semantics too: a value sets it, omitted keeps it; Create
+	// reconciles a null plan.
+	ContextWindowOverrideTokens *int32  `json:"context_window_override_tokens,omitempty"`
+	ChangeNote                  *string `json:"change_note,omitempty"`
 	llmCooldownFields
 }
 
@@ -604,7 +678,10 @@ type llmModelMappingUpdateRequest struct {
 	// detection (`auto`), a bool sets it. A RawMessage, because a nil pointer
 	// cannot be told apart from an explicit null.
 	ReasoningEffortSupport json.RawMessage `json:"reasoning_effort_support,omitempty"`
-	ChangeNote             *string         `json:"change_note,omitempty"`
+	// Tri-state as well: omitted keeps the stored override, JSON null clears
+	// it, a number sets it.
+	ContextWindowOverrideTokens json.RawMessage `json:"context_window_override_tokens,omitempty"`
+	ChangeNote                  *string         `json:"change_note,omitempty"`
 	llmCooldownFields
 }
 
@@ -639,6 +716,12 @@ type llmModelMappingResponse struct {
 	RequestTimeoutSecs    *int32 `json:"request_timeout_secs"`
 	// Absent from a platform that predates it, which reads as `auto`.
 	ReasoningEffortSupport *bool `json:"reasoning_effort_support"`
+	// Absent from a platform that predates them (before v2.63.0), which reads
+	// as null. The resolved window and its source are filled in by the
+	// org-wide listing only; a create or update response never carries them.
+	ContextWindowOverrideTokens *int32  `json:"context_window_override_tokens"`
+	ContextWindowTokens         *int64  `json:"context_window_tokens"`
+	ContextWindowSource         *string `json:"context_window_source"`
 
 	CooldownFailureThreshold int32 `json:"cooldown_failure_threshold"`
 	CooldownWindowSecs       int32 `json:"cooldown_window_secs"`
@@ -689,20 +772,21 @@ func llmMappingKind(plan *llmModelMappingResourceModel) string {
 func buildLlmModelMappingCreateRequest(plan *llmModelMappingResourceModel) *llmModelMappingCreateRequest {
 	kind := llmMappingKind(plan)
 	return &llmModelMappingCreateRequest{
-		Kind:                   &kind,
-		ProviderID:             plan.ProviderID.ValueString(),
-		ModelAlias:             plan.ModelAlias.ValueString(),
-		UpstreamModel:          plan.UpstreamModel.ValueString(),
-		Enabled:                boolPtrFromBool(plan.Enabled),
-		Priority:               int32PtrFromInt64(plan.Priority),
-		RetryOn429Count:        int32PtrFromInt64(plan.RetryOn429Count),
-		RetryOn429MaxWaitSecs:  int32PtrFromInt64(plan.RetryOn429MaxWaitSecs),
-		BareAlias:              boolPtrFromBool(plan.BareAlias),
-		StreamIdleTimeoutSecs:  int32PtrFromInt64(plan.StreamIdleTimeoutSecs),
-		RequestTimeoutSecs:     int32PtrFromInt64(plan.RequestTimeoutSecs),
-		ReasoningEffortSupport: reasoningEffortCreateWire(plan.ReasoningEffortSupport),
-		ChangeNote:             stringPtrIfKnown(plan.ChangeNote),
-		llmCooldownFields:      plannedCooldown(plan),
+		Kind:                        &kind,
+		ProviderID:                  plan.ProviderID.ValueString(),
+		ModelAlias:                  plan.ModelAlias.ValueString(),
+		UpstreamModel:               plan.UpstreamModel.ValueString(),
+		Enabled:                     boolPtrFromBool(plan.Enabled),
+		Priority:                    int32PtrFromInt64(plan.Priority),
+		RetryOn429Count:             int32PtrFromInt64(plan.RetryOn429Count),
+		RetryOn429MaxWaitSecs:       int32PtrFromInt64(plan.RetryOn429MaxWaitSecs),
+		BareAlias:                   boolPtrFromBool(plan.BareAlias),
+		StreamIdleTimeoutSecs:       int32PtrFromInt64(plan.StreamIdleTimeoutSecs),
+		RequestTimeoutSecs:          int32PtrFromInt64(plan.RequestTimeoutSecs),
+		ReasoningEffortSupport:      reasoningEffortCreateWire(plan.ReasoningEffortSupport),
+		ContextWindowOverrideTokens: int32PtrFromInt64(plan.ContextWindowOverrideTokens),
+		ChangeNote:                  stringPtrIfKnown(plan.ChangeNote),
+		llmCooldownFields:           plannedCooldown(plan),
 	}
 }
 
@@ -712,18 +796,19 @@ func buildLlmModelMappingUpdateRequest(plan *llmModelMappingResourceModel) *llmM
 	modelAlias := plan.ModelAlias.ValueString()
 	upstreamModel := plan.UpstreamModel.ValueString()
 	return &llmModelMappingUpdateRequest{
-		ModelAlias:             &modelAlias,
-		UpstreamModel:          &upstreamModel,
-		Enabled:                boolPtrFromBool(plan.Enabled),
-		Priority:               int32PtrFromInt64(plan.Priority),
-		RetryOn429Count:        int32PtrFromInt64(plan.RetryOn429Count),
-		RetryOn429MaxWaitSecs:  int32PtrFromInt64(plan.RetryOn429MaxWaitSecs),
-		BareAlias:              boolPtrFromBool(plan.BareAlias),
-		StreamIdleTimeoutSecs:  int32PtrFromInt64(plan.StreamIdleTimeoutSecs),
-		RequestTimeoutSecs:     int32PtrFromInt64(plan.RequestTimeoutSecs),
-		ReasoningEffortSupport: reasoningEffortWire(plan.ReasoningEffortSupport),
-		ChangeNote:             stringPtrIfKnown(plan.ChangeNote),
-		llmCooldownFields:      plannedCooldown(plan),
+		ModelAlias:                  &modelAlias,
+		UpstreamModel:               &upstreamModel,
+		Enabled:                     boolPtrFromBool(plan.Enabled),
+		Priority:                    int32PtrFromInt64(plan.Priority),
+		RetryOn429Count:             int32PtrFromInt64(plan.RetryOn429Count),
+		RetryOn429MaxWaitSecs:       int32PtrFromInt64(plan.RetryOn429MaxWaitSecs),
+		BareAlias:                   boolPtrFromBool(plan.BareAlias),
+		StreamIdleTimeoutSecs:       int32PtrFromInt64(plan.StreamIdleTimeoutSecs),
+		RequestTimeoutSecs:          int32PtrFromInt64(plan.RequestTimeoutSecs),
+		ReasoningEffortSupport:      reasoningEffortWire(plan.ReasoningEffortSupport),
+		ContextWindowOverrideTokens: contextWindowOverrideWire(plan.ContextWindowOverrideTokens),
+		ChangeNote:                  stringPtrIfKnown(plan.ChangeNote),
+		llmCooldownFields:           plannedCooldown(plan),
 	}
 }
 
@@ -747,6 +832,10 @@ func applyLlmModelMappingResponse(mapping *llmModelMappingResponse, changeNote t
 		RequestTimeoutSecs:    int64FromInt32Ptr(mapping.RequestTimeoutSecs),
 
 		ReasoningEffortSupport: types.StringValue(reasoningEffortValue(mapping.ReasoningEffortSupport)),
+
+		ContextWindowOverrideTokens: int64FromInt32Ptr(mapping.ContextWindowOverrideTokens),
+		ContextWindowTokens:         types.Int64PointerValue(mapping.ContextWindowTokens),
+		ContextWindowSource:         types.StringPointerValue(mapping.ContextWindowSource),
 
 		CooldownFailureThreshold: types.Int64Value(int64(mapping.CooldownFailureThreshold)),
 		CooldownWindowSecs:       types.Int64Value(int64(mapping.CooldownWindowSecs)),
