@@ -114,8 +114,11 @@ type fakeLlmModelMapping struct {
 	// ReasoningEffortSupport: nil is "auto" (the gateway's detection). Only
 	// a kind = "model" row may carry a value (the platform's V94 CHECK).
 	ReasoningEffortSupport *bool
-	Cooldown               fakeLlmCooldown
-	LastChangeNote         *string
+	// ContextWindowOverrideTokens: an admin-declared window. Only a
+	// kind = "model" row may carry one, in 1..10,000,000.
+	ContextWindowOverrideTokens *int64
+	Cooldown                    fakeLlmCooldown
+	LastChangeNote              *string
 }
 
 // fakeLlmCooldown is a route's passive cooldown policy (BCP-2671 H5): six NOT
@@ -341,6 +344,15 @@ type fakeLlmGatewayServer struct {
 	// without model_mappings.reasoning_effort_support: the field is ignored
 	// on writes and absent from responses.
 	predatesReasoningEffort bool
+	// predatesContextWindow makes the fake behave like a platform release
+	// before v2.63.0: context_window_override_tokens is ignored on writes, and
+	// none of the context-window fields appear in responses.
+	predatesContextWindow bool
+	// catalogContextWindows and providerListContextWindows are the windows
+	// the provider catalog and the provider's public model list publish,
+	// keyed by fakeContextWindowKey(provider id, upstream model).
+	catalogContextWindows      map[string]int64
+	providerListContextWindows map[string]int64
 	// defaultModelAccess ("" = allow) and requireRoutingPolicy are the later
 	// governance_config columns (V70, V78).
 	defaultModelAccess   string
@@ -1251,6 +1263,38 @@ func (f *fakeLlmGatewayServer) findMapping(id string) *fakeLlmModelMapping {
 const fakeReasoningEffortRouteError = "reasoning_effort_support is set on the model itself (kind: model), " +
 	"not on a route target; every route to the model inherits it"
 
+// fakeContextWindowRouteError and fakeContextWindowRangeError are the
+// platform's 400s for context_window_override_tokens.
+const (
+	fakeContextWindowRouteError = "context_window_override_tokens is set on the model itself (Providers → Models), " +
+		"not on a route target; every route to the model inherits it"
+	fakeContextWindowRangeError = "context_window_override_tokens must be between 1 and 10000000"
+)
+
+func fakeContextWindowKey(providerID, upstream string) string { return providerID + "/" + upstream }
+
+func fakeContextWindowInRange(tokens int64) bool { return tokens >= 1 && tokens <= 10_000_000 }
+
+// resolveContextWindow resolves a row's window as the org-wide listing does:
+// the override on the model's own row (which a route inherits), then the
+// catalog, then the provider's public list. Callers hold f.mu.
+func (f *fakeLlmGatewayServer) resolveContextWindow(m *fakeLlmModelMapping) (any, any) {
+	for _, anchor := range f.mappings {
+		if anchor.Kind == "model" && anchor.ProviderID == m.ProviderID && anchor.UpstreamModel == m.UpstreamModel &&
+			anchor.ContextWindowOverrideTokens != nil {
+			return *anchor.ContextWindowOverrideTokens, "override"
+		}
+	}
+	key := fakeContextWindowKey(m.ProviderID, m.UpstreamModel)
+	if tokens, ok := f.catalogContextWindows[key]; ok {
+		return tokens, "catalog"
+	}
+	if tokens, ok := f.providerListContextWindows[key]; ok {
+		return tokens, "provider_list"
+	}
+	return nil, nil
+}
+
 func mappingJSON(f *fakeLlmGatewayServer, m *fakeLlmModelMapping, withProvider bool) map[string]any {
 	out := map[string]any{
 		"id":                         m.ID,
@@ -1269,6 +1313,14 @@ func mappingJSON(f *fakeLlmGatewayServer, m *fakeLlmModelMapping, withProvider b
 	}
 	if !f.predatesReasoningEffort {
 		out["reasoning_effort_support"] = m.ReasoningEffortSupport
+	}
+	if !f.predatesContextWindow {
+		out["context_window_override_tokens"] = m.ContextWindowOverrideTokens
+		// Only the org-wide listing resolves the window; the create and
+		// update responses (a bare ModelMapping) have no such fields.
+		if withProvider {
+			out["context_window_tokens"], out["context_window_source"] = f.resolveContextWindow(m)
+		}
 	}
 	raw, _ := json.Marshal(m.Cooldown)
 	_ = json.Unmarshal(raw, &out)
@@ -1351,8 +1403,10 @@ func (f *fakeLlmGatewayServer) createModelMapping(w http.ResponseWriter, r *http
 		StreamIdleTimeoutSecs *int64  `json:"stream_idle_timeout_secs"`
 		RequestTimeoutSecs    *int64  `json:"request_timeout_secs"`
 		// Upsert semantics: a value sets it; omitted or null keeps it.
-		ReasoningEffortSupport *bool   `json:"reasoning_effort_support"`
-		ChangeNote             *string `json:"change_note"`
+		ReasoningEffortSupport *bool `json:"reasoning_effort_support"`
+		// Upsert semantics too: a value sets it; omitted or null keeps it.
+		ContextWindowOverrideTokens *int64  `json:"context_window_override_tokens"`
+		ChangeNote                  *string `json:"change_note"`
 		fakeLlmCooldownPatch
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -1361,6 +1415,9 @@ func (f *fakeLlmGatewayServer) createModelMapping(w http.ResponseWriter, r *http
 	}
 	if f.predatesReasoningEffort {
 		body.ReasoningEffortSupport = nil
+	}
+	if f.predatesContextWindow {
+		body.ContextWindowOverrideTokens = nil
 	}
 	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
 	if !ok {
@@ -1406,6 +1463,16 @@ func (f *fakeLlmGatewayServer) createModelMapping(w http.ResponseWriter, r *http
 	if body.ReasoningEffortSupport != nil && kind != "model" {
 		writeLlmError(w, http.StatusBadRequest, fakeReasoningEffortRouteError)
 		return
+	}
+	if body.ContextWindowOverrideTokens != nil {
+		if kind != "model" {
+			writeLlmError(w, http.StatusBadRequest, fakeContextWindowRouteError)
+			return
+		}
+		if !fakeContextWindowInRange(*body.ContextWindowOverrideTokens) {
+			writeLlmError(w, http.StatusBadRequest, fakeContextWindowRangeError)
+			return
+		}
 	}
 	// Bare-callable by default for routes, never for enablements.
 	bareAlias := kind == "route"
@@ -1457,6 +1524,9 @@ func (f *fakeLlmGatewayServer) createModelMapping(w http.ResponseWriter, r *http
 		if body.ReasoningEffortSupport != nil {
 			anchor.ReasoningEffortSupport = body.ReasoningEffortSupport
 		}
+		if body.ContextWindowOverrideTokens != nil {
+			anchor.ContextWindowOverrideTokens = body.ContextWindowOverrideTokens
+		}
 		_ = json.NewEncoder(w).Encode(mappingJSON(f, anchor, false))
 		return
 	}
@@ -1476,21 +1546,22 @@ func (f *fakeLlmGatewayServer) createModelMapping(w http.ResponseWriter, r *http
 	}
 
 	m := &fakeLlmModelMapping{
-		Kind:                   kind,
-		ID:                     f.newID("bbbb"),
-		ProviderID:             body.ProviderID,
-		ModelAlias:             body.ModelAlias,
-		UpstreamModel:          body.UpstreamModel,
-		Enabled:                enabled,
-		Priority:               body.Priority,
-		RetryOn429Count:        body.RetryOn429Count,
-		RetryOn429MaxWaitSecs:  body.RetryOn429MaxWaitSecs,
-		BareAlias:              bareAlias,
-		StreamIdleTimeoutSecs:  streamIdle,
-		RequestTimeoutSecs:     requestTimeout,
-		ReasoningEffortSupport: body.ReasoningEffortSupport,
-		Cooldown:               cooldown,
-		LastChangeNote:         note,
+		Kind:                        kind,
+		ID:                          f.newID("bbbb"),
+		ProviderID:                  body.ProviderID,
+		ModelAlias:                  body.ModelAlias,
+		UpstreamModel:               body.UpstreamModel,
+		Enabled:                     enabled,
+		Priority:                    body.Priority,
+		RetryOn429Count:             body.RetryOn429Count,
+		RetryOn429MaxWaitSecs:       body.RetryOn429MaxWaitSecs,
+		BareAlias:                   bareAlias,
+		StreamIdleTimeoutSecs:       streamIdle,
+		RequestTimeoutSecs:          requestTimeout,
+		ReasoningEffortSupport:      body.ReasoningEffortSupport,
+		ContextWindowOverrideTokens: body.ContextWindowOverrideTokens,
+		Cooldown:                    cooldown,
+		LastChangeNote:              note,
 	}
 	f.mappings = append(f.mappings, m)
 	_ = json.NewEncoder(w).Encode(mappingJSON(f, m, false))
@@ -1515,7 +1586,9 @@ func (f *fakeLlmGatewayServer) updateModelMapping(w http.ResponseWriter, r *http
 		RequestTimeoutSecs    *int64  `json:"request_timeout_secs"`
 		// Tri-state: omitted keeps, null clears (back to detection), a bool sets.
 		ReasoningEffortSupport json.RawMessage `json:"reasoning_effort_support"`
-		ChangeNote             *string         `json:"change_note"`
+		// Tri-state: omitted keeps, null clears the override, a number sets it.
+		ContextWindowOverrideTokens json.RawMessage `json:"context_window_override_tokens"`
+		ChangeNote                  *string         `json:"change_note"`
 		fakeLlmCooldownPatch
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -1524,6 +1597,9 @@ func (f *fakeLlmGatewayServer) updateModelMapping(w http.ResponseWriter, r *http
 	}
 	if f.predatesReasoningEffort {
 		body.ReasoningEffortSupport = nil
+	}
+	if f.predatesContextWindow {
+		body.ContextWindowOverrideTokens = nil
 	}
 	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
 	if !ok {
@@ -1541,6 +1617,26 @@ func (f *fakeLlmGatewayServer) updateModelMapping(w http.ResponseWriter, r *http
 			writeLlmError(w, http.StatusBadRequest, fakeReasoningEffortRouteError)
 			return
 		}
+	}
+
+	contextWindowSet := len(body.ContextWindowOverrideTokens) > 0
+	contextWindow := m.ContextWindowOverrideTokens
+	if contextWindowSet {
+		contextWindow = nil
+		if err := json.Unmarshal(body.ContextWindowOverrideTokens, &contextWindow); err != nil {
+			writeLlmError(w, http.StatusBadRequest, "context_window_override_tokens must be an integer or null")
+			return
+		}
+		// Range-checked only when this write sets it, as the platform does.
+		if contextWindow != nil && !fakeContextWindowInRange(*contextWindow) {
+			writeLlmError(w, http.StatusBadRequest, fakeContextWindowRangeError)
+			return
+		}
+	}
+	// The kind rule applies to the merged value, so a null on a route is fine.
+	if contextWindow != nil && m.Kind != "model" {
+		writeLlmError(w, http.StatusBadRequest, fakeContextWindowRouteError)
+		return
 	}
 
 	if m.Kind == "model" && ((body.ModelAlias != nil && *body.ModelAlias != m.ModelAlias) ||
@@ -1583,6 +1679,7 @@ func (f *fakeLlmGatewayServer) updateModelMapping(w http.ResponseWriter, r *http
 	if reasoningSet {
 		updated.ReasoningEffortSupport = reasoning
 	}
+	updated.ContextWindowOverrideTokens = contextWindow
 	retryCount := updated.RetryOn429Count
 	retryMaxWait := updated.RetryOn429MaxWaitSecs
 	if !validLlmMappingRanges(w, retryCount, retryMaxWait,
