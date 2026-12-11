@@ -145,6 +145,7 @@ func (p *BarndoorProvider) Resources(ctx context.Context) []func() resource.Reso
 		NewDlpFieldControlPolicyResource,
 		NewDlpMcpBaselinePolicyResource,
 		NewDlpMcpPolicyResource,
+		NewDlpMetadataPolicyResource,
 		NewDlpOrgConfigResource,
 		NewIdpResource,
 		NewLlmAPIKeyLifetimeGroupOverrideResource,
