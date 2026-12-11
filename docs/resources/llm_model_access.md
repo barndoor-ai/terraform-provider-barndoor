@@ -5,6 +5,7 @@ subcategory: ""
 description: |-
   Manages an LLM Gateway model-access policy: an allowlist or denylist of models and providers, applied to an identity scope (the organization, a user, an IdP group, …).
   scope_type with scope_ids (UUID-keyed scopes) or scope_values (name-keyed role/group scopes) answers who the policy applies to, and the policy applies when any listed entity matches; the targets list answers what is allowed or denied and is OR-ed when matching. A route_group target stands for the current members of a barndoor_llm_model_route_group, so editing the group changes what the policy covers without an edit to the policy. Removing a scope from configuration unbinds it in place.
+  From platform v2.67.0 model access is deny-by-default for every organization: a model or route is usable only where an applicable allowlist grants it, so every caller needs one. Allowlists that apply to the same caller are combined, and any one of them granting is enough, so an organization-scoped allowlist of everything also lifts every narrower allowlist. A matching denylist always wins.
 ---
 
 # barndoor_llm_model_access (Resource)
@@ -12,6 +13,8 @@ description: |-
 Manages an LLM Gateway model-access policy: an allowlist or denylist of models and providers, applied to an identity scope (the organization, a user, an IdP group, …).
 
 `scope_type` with `scope_ids` (UUID-keyed scopes) or `scope_values` (name-keyed `role`/`group` scopes) answers *who* the policy applies to, and the policy applies when any listed entity matches; the `targets` list answers *what* is allowed or denied and is OR-ed when matching. A `route_group` target stands for the current members of a `barndoor_llm_model_route_group`, so editing the group changes what the policy covers without an edit to the policy. Removing a scope from configuration unbinds it in place.
+
+From platform v2.67.0 model access is deny-by-default for every organization: a model or route is usable only where an applicable `allowlist` grants it, so every caller needs one. Allowlists that apply to the same caller are combined, and any one of them granting is enough, so an organization-scoped allowlist of everything also lifts every narrower allowlist. A matching `denylist` always wins.
 
 ## Example Usage
 
