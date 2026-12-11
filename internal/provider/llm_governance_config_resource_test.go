@@ -47,6 +47,10 @@ func TestLlmGovernanceConfigResource_Schema(t *testing.T) {
 	if !resp.Schema.Attributes["id"].IsComputed() {
 		t.Error("id should be Computed")
 	}
+	if msg := resp.Schema.Attributes["default_model_access"].GetDeprecationMessage(); msg == "" {
+		t.Error("default_model_access should be deprecated: the platform is always deny from " +
+			llmAlwaysDenyPlatformVersion)
+	}
 }
 
 // --- lifecycle (real plan/apply against the fake) ---------------------------------
@@ -92,6 +96,8 @@ resource "barndoor_llm_governance_config" "test" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(resourceName, "id", fakeLlmOrgID),
 					resource.TestCheckResourceAttr(resourceName, "require_pricing_for_mappings", "false"),
+					// An unconfigured posture reports the platform's: always deny.
+					resource.TestCheckResourceAttr(resourceName, "default_model_access", "deny"),
 					governanceIs(false),
 				),
 			},
@@ -242,7 +248,6 @@ resource "barndoor_llm_governance_config" "test" {
 }
 
 func TestLlmGovernanceConfigResource_managesPostureAndRoutingRequirement(t *testing.T) {
-	fake := setupLlmGatewayTest(t)
 	const resourceName = "barndoor_llm_governance_config.test"
 
 	config := func(posture string, routing bool) string {
@@ -254,7 +259,7 @@ resource "barndoor_llm_governance_config" "test" {
 }
 `, posture, routing)
 	}
-	stored := func(posture string, routing bool) resource.TestCheckFunc {
+	stored := func(fake *fakeLlmGatewayServer, posture string, routing bool) resource.TestCheckFunc {
 		return func(*terraform.State) error {
 			fake.mu.Lock()
 			defer fake.mu.Unlock()
@@ -266,6 +271,9 @@ resource "barndoor_llm_governance_config" "test" {
 		}
 	}
 
+	// From v2.67.0: deny is accepted (and changes nothing), allow is refused
+	// with the platform's reason, and the refused apply writes nothing.
+	current := setupLlmGatewayTest(t)
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
@@ -274,7 +282,7 @@ resource "barndoor_llm_governance_config" "test" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(resourceName, "default_model_access", "deny"),
 					resource.TestCheckResourceAttr(resourceName, "require_routing_policy", "true"),
-					stored("deny", true),
+					stored(current, "deny", true),
 				),
 			},
 			{
@@ -288,8 +296,34 @@ resource "barndoor_llm_governance_config" "test" {
 				ImportStateVerify: true,
 			},
 			{
+				Config:      config("allow", false),
+				ExpectError: regexp.MustCompile(`default_model_access must be 'deny'`),
+			},
+			{
+				// The refused write left the stored settings alone.
+				Config: config("deny", true),
+				Check:  stored(current, "deny", true),
+			},
+		},
+	})
+
+	// Before v2.67.0 the posture was an org choice, and the provider still
+	// manages it in both directions there.
+	older := setupLlmGatewayTest(t)
+	older.predatesAlwaysDeny = true
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config("deny", true),
+				Check:  stored(older, "deny", true),
+			},
+			{
 				Config: config("allow", false),
-				Check:  stored("allow", false),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "default_model_access", "allow"),
+					stored(older, "allow", false),
+				),
 			},
 		},
 	})
@@ -306,6 +340,62 @@ resource "barndoor_llm_governance_config" "test" {
 `,
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`value must be one of`),
+			},
+		},
+	})
+}
+
+// TestLlmGovernanceConfigResource_platformUpgradeToAlwaysDeny walks the
+// upgrade an existing configuration goes through: managed as allow on an
+// older platform, then the platform moves to always-deny and rewrites the
+// stored posture. Following the deprecation (removing the attribute) must
+// plan nothing and apply cleanly; keeping allow must fail with the reason.
+func TestLlmGovernanceConfigResource_platformUpgradeToAlwaysDeny(t *testing.T) {
+	fake := setupLlmGatewayTest(t)
+	fake.predatesAlwaysDeny = true
+	const resourceName = "barndoor_llm_governance_config.test"
+
+	withAllow := `
+resource "barndoor_llm_governance_config" "test" {
+  require_pricing_for_mappings = true
+  default_model_access         = "allow"
+}
+`
+	withoutPosture := `
+resource "barndoor_llm_governance_config" "test" {
+  require_pricing_for_mappings = true
+}
+`
+	upgrade := func() {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		// The platform release migrates every stored posture to deny.
+		fake.predatesAlwaysDeny = false
+		fake.defaultModelAccess = "deny"
+	}
+
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: withAllow,
+				Check:  resource.TestCheckResourceAttr(resourceName, "default_model_access", "allow"),
+			},
+			{
+				PreConfig:   upgrade,
+				Config:      withAllow,
+				ExpectError: regexp.MustCompile(`default_model_access must be 'deny'`),
+			},
+			{
+				Config:   withoutPosture,
+				PlanOnly: true,
+			},
+			{
+				Config: withoutPosture,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceName, "default_model_access", "deny"),
+					resource.TestCheckResourceAttr(resourceName, "require_pricing_for_mappings", "true"),
+				),
 			},
 		},
 	})

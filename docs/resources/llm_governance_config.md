@@ -37,7 +37,7 @@ resource "barndoor_llm_governance_config" "org" {
 
 ### Optional
 
-- `default_model_access` (String) What happens to a request for a model that no model-access policy mentions: `allow` (the platform default) or `deny`. Setting `deny` requires at least one enabled allowlist, so switching over cannot lock the organization out; the API rejects it otherwise. Allowlists narrow access and never grant it on their own, so `deny` is what makes them a closed list. Keeps the stored value when unset.
+- `default_model_access` (String, Deprecated) What happens to a request for a model that no model-access policy mentions. From platform v2.67.0 this is always `deny`: a model or route is usable only where an allowlist (`barndoor_llm_model_access`) grants it, and the API rejects `allow`. Remove the attribute from configuration; the computed value keeps reporting `deny`. On an older platform it is `allow` (that platform's default) or `deny`, and setting `deny` requires at least one enabled allowlist. Keeps the stored value when unset.
 - `require_routing_policy` (Boolean) Whether callers must address a routing policy rather than naming a model directly on the chat surfaces. `/v1/systemone` (TypeSafe Jev) is exempt, because a routing policy only chooses between chat models. Model access, budgets, rate limits and DLP still apply there. The platform default is `false`. Keeps the stored value when unset.
 
 ### Read-Only
