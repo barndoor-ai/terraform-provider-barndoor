@@ -353,10 +353,15 @@ type fakeLlmGatewayServer struct {
 	// keyed by fakeContextWindowKey(provider id, upstream model).
 	catalogContextWindows      map[string]int64
 	providerListContextWindows map[string]int64
-	// defaultModelAccess ("" = allow) and requireRoutingPolicy are the later
-	// governance_config columns (V70, V78).
+	// defaultModelAccess ("" = the platform default) and requireRoutingPolicy
+	// are the later governance_config columns.
 	defaultModelAccess   string
 	requireRoutingPolicy bool
+	// predatesAlwaysDeny makes the fake behave like a platform release before
+	// v2.67.0, where default_model_access was an org choice defaulting to
+	// allow. From v2.67.0 it is always deny: an omitted value reads as deny
+	// and allow is refused with a 400.
+	predatesAlwaysDeny bool
 
 	// lifetimeDefault, lifetimeGroups, lifetimeRoles and lifetimeUsers back the API key
 	// lifetime policy family; see llm_gateway_fake_lifetime_test.go.
@@ -2713,7 +2718,7 @@ func (f *fakeLlmGatewayServer) handleGovernanceConfig(w http.ResponseWriter, r *
 		// The later fields are #[serde(default)]: an omitted key takes the
 		// default rather than keeping the stored value, and the row is
 		// upserted whole.
-		posture, routing := "allow", false
+		posture, routing := f.defaultPostureLocked(), false
 		if v, ok := raw["default_model_access"]; ok {
 			_ = json.Unmarshal(v, &posture)
 		}
@@ -2723,6 +2728,14 @@ func (f *fakeLlmGatewayServer) handleGovernanceConfig(w http.ResponseWriter, r *
 		if !slices.Contains([]string{"allow", "deny"}, posture) {
 			http.Error(w, "Failed to deserialize the JSON body into the target type: "+
 				"default_model_access: unknown variant `"+posture+"`", http.StatusUnprocessableEntity)
+			return
+		}
+		// From v2.67.0 the handler refuses an open posture before writing
+		// anything (routes/admin/governance_config.rs reject_open_posture).
+		if posture == "allow" && !f.predatesAlwaysDeny {
+			writeLlmError(w, http.StatusBadRequest,
+				"default_model_access must be 'deny': model access is deny-by-default for every "+
+					"organization. Grant access with allowlist model access policies instead.")
 			return
 		}
 		f.governance = &val
@@ -2743,13 +2756,22 @@ func (f *fakeLlmGatewayServer) governanceJSON() map[string]any {
 	}
 	posture := f.defaultModelAccess
 	if posture == "" {
-		posture = "allow"
+		posture = f.defaultPostureLocked()
 	}
 	return map[string]any{
 		"require_pricing_for_mappings": pricing,
 		"default_model_access":         posture,
 		"require_routing_policy":       f.requireRoutingPolicy,
 	}
+}
+
+// defaultPostureLocked is the posture an org with no stored value has: deny
+// from v2.67.0, allow before it. Callers hold f.mu.
+func (f *fakeLlmGatewayServer) defaultPostureLocked() string {
+	if f.predatesAlwaysDeny {
+		return "allow"
+	}
+	return "deny"
 }
 
 // setGovernanceValue flips the stored governance flag out-of-band, as if an

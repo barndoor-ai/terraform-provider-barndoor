@@ -31,9 +31,16 @@ import (
 // configuration behaves as if it was never managed.
 const llmGovernanceConfigDefaultRequirePricing = false
 
-// llmDefaultModelAccessPostures are the DefaultModelAccess enum's wire values
-// (V70, BCP-3887).
+// llmDefaultModelAccessPostures are the DefaultModelAccess enum's wire values.
+// Both stay valid at plan time because a platform older than
+// llmAlwaysDenyPlatformVersion still accepts `allow`; from that version the
+// API refuses it with a 400 that names the reason.
 var llmDefaultModelAccessPostures = []string{"allow", "deny"}
+
+// llmAlwaysDenyPlatformVersion is the first platform release in which model
+// access is deny-by-default for every organization: the posture is always
+// `deny`, the API rejects `allow`, and the app no longer has a toggle.
+const llmAlwaysDenyPlatformVersion = "v2.67.0"
 
 // Ensure the resource satisfies the framework interfaces it relies on.
 var (
@@ -98,10 +105,16 @@ func (r *llmGovernanceConfigResource) Schema(_ context.Context, _ resource.Schem
 			},
 			"default_model_access": schema.StringAttribute{
 				MarkdownDescription: "What happens to a request for a model that no model-access policy " +
-					"mentions: `allow` (the platform default) or `deny`. Setting `deny` requires at least one " +
-					"enabled allowlist, so switching over cannot lock the organization out; the API rejects " +
-					"it otherwise. Allowlists narrow access and never grant it on their own, so `deny` is " +
-					"what makes them a closed list. Keeps the stored value when unset.",
+					"mentions. From platform " + llmAlwaysDenyPlatformVersion + " this is always `deny`: a " +
+					"model or route is usable only where an allowlist (`barndoor_llm_model_access`) grants it, " +
+					"and the API rejects `allow`. Remove the attribute from configuration; the computed " +
+					"value keeps reporting `deny`. On an older platform it is `allow` (that platform's default) " +
+					"or `deny`, and setting `deny` requires at least one enabled allowlist. Keeps the stored " +
+					"value when unset.",
+				DeprecationMessage: "From platform " + llmAlwaysDenyPlatformVersion + " model access is " +
+					"always deny-by-default: the API rejects \"allow\" and \"deny\" changes nothing. Grant " +
+					"access with barndoor_llm_model_access allowlists and remove default_model_access " +
+					"from configuration.",
 				Optional: true,
 				Computed: true,
 				Validators: []validator.String{
@@ -303,7 +316,8 @@ type llmGovernanceConfigPayload struct {
 }
 
 // applyTo maps the server's view onto a state model. A platform too old to
-// report default_model_access has only the allow posture.
+// report default_model_access has only the allow posture; from
+// llmAlwaysDenyPlatformVersion the platform always reports deny.
 func (cfg llmGovernanceConfigPayload) applyTo(m *llmGovernanceConfigResourceModel) {
 	posture := cfg.DefaultModelAccess
 	if posture == "" {

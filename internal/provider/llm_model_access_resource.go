@@ -90,7 +90,12 @@ func (r *llmModelAccessResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"answers *who* the policy applies to, and the policy applies when any listed entity matches; the `targets` " +
 			"list answers *what* is allowed or denied and is OR-ed when matching. A `route_group` target " +
 			"stands for the current members of a `barndoor_llm_model_route_group`, so editing the group " +
-			"changes what the policy covers without an edit to the policy. Removing a scope from configuration unbinds it in place.",
+			"changes what the policy covers without an edit to the policy. Removing a scope from configuration unbinds it in place.\n\n" +
+			"From platform " + llmAlwaysDenyPlatformVersion + " model access is deny-by-default for every " +
+			"organization: a model or route is usable only where an applicable `allowlist` grants it, so " +
+			"every caller needs one. Allowlists that apply to the same caller are combined, and any one of " +
+			"them granting is enough, so an organization-scoped allowlist of everything also lifts every " +
+			"narrower allowlist. A matching `denylist` always wins.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "Policy UUID assigned by the API; also the `terraform import` key.",
