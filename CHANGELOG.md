@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 (2026-12-14)
 
 FEATURES:
 
-* **New Resource:** `barndoor_llm_api_key_lifetime_role_override` overrides the API key lifetime default for users with one IdP role (a role synced from the identity provider, the same kind Model Access matches, not the platform admin role). Role overrides count alongside group overrides: a user covered by several gets the strictest, and a user override still wins over both. An override with no limits exempts the role. Changing `role_name` forces a new override; import is by id. Rejects `fixed_lifetime` without `max_lifetime_days` at plan time. Requires a platform that serves role overrides (API version 2.39.0 or later).
+* **New Resource:** `barndoor_llm_api_key_lifetime_role_override` overrides the API key lifetime default for users with one IdP role (a role synced from the identity provider, the same kind Model Access matches, not the platform admin role). Role overrides count alongside group overrides: a user covered by several gets the strictest, and a user override still wins over both. An override with no limits exempts the role. Changing `role_name` forces a new override; import is by id. Rejects `fixed_lifetime` without `max_lifetime_days` at plan time. Requires Barndoor platform v2.61.0 or later.
 * **New Data Source:** `barndoor_llm_model_mapping` looks up a model mapping by `id`, or by `provider_id` and `model_alias` (with an optional `kind` when a route carries the model's own name), including its resolved context window. Useful for a model enabled in the Barndoor app.
 
 ENHANCEMENTS:
