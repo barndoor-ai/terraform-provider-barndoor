@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+FEATURES:
+
+* **New Resource:** `barndoor_dlp_metadata_policy` manages an MCP server's Data Protection metadata policy: an optional `name` and ordered metadata `rules` (JSON, each with `tool = "*"` and at least one `when` condition) that act on connector signals such as a Google Drive label or a Slack channel. A server has at most one; creating one for a server that already has one fails and names the id to import. Rules other than metadata rules, more than 50 rules, and a `rule_id` are rejected at plan time. Read-only `rule_ids` lists each rule's id, and an update sends ids back so an edited rule keeps its id. Import is by id. The metadata policy API must be enabled for the organization; until it is, the API refuses every request with a 409 and the provider says so. Requires platform v2.59.0 or later.
+
+ENHANCEMENTS:
+
+* resource/`barndoor_dlp_field_control_policy`: in an organization with metadata policies, the resource manages metadata rules (`tool = "*"` with a `when` condition) only when its `rules` list at least one. When they list none, it leaves the server's metadata rules on the server and out of state, so `barndoor_dlp_metadata_policy` can manage them without the two overwriting each other. For a server with a metadata policy, destroying it removes only its field rules, and creating it takes over the policy left behind (one with no field rules and the same `enabled`) instead of failing, so a replace keeps the metadata policy. In other organizations it manages every rule, as before. Requires platform v2.59.0 or later.
+
+BUG FIXES:
+
+* resource/`barndoor_dlp_field_control_policy`: for organizations whose rules carry a platform-made `rule_id`, every apply failed with "Provider produced inconsistent result". Ids are kept out of `rules` and listed, in order, in the new read-only `rule_ids`; an update sends each kept rule's id back, so an edited rule keeps its id. A `rule_id` set in `rules` is now rejected at plan time (the platform sets it); remove it from configurations that used it as a rule key of their own. Requires platform v2.59.0 or later.
+
+NOTES:
+
+* resource/`barndoor_dlp_field_control_policy`: in an organization with metadata policies, removing the last metadata rule from `rules` no longer deletes it; the plan warns and the apply keeps it on the server. Manage or delete it with `barndoor_dlp_metadata_policy`.
+
 ## 0.13.0 (2026-12-14)
 
 FEATURES:

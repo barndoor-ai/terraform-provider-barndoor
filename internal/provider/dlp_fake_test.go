@@ -148,6 +148,27 @@ type fakeDlpServer struct {
 	nextFieldPolicyID int
 	// fieldPolicies keeps insertion order for a stable listing.
 	fieldPolicies []*fakeDlpFieldControlPolicy
+
+	// ruleIDsHidden simulates an organization without metadata policies:
+	// field-control reads strip rule ids, ids sent back are dropped, and the
+	// metadata-policy routes answer 409.
+	ruleIDsHidden bool
+	nextRuleID    int
+	// lastFieldPolicyPutRules records the rules of the last field-control
+	// PUT, as sent.
+	lastFieldPolicyPutRules json.RawMessage
+
+	nextMetadataPolicyID int
+	// metadataPolicies holds each server's metadata policy record, keyed by
+	// MCP server id. Its rules are the metadata rules of the server's field
+	// control policy, where the platform also keeps them.
+	metadataPolicies map[string]*fakeDlpMetadataPolicy
+	// lastMetadataPolicyPutRules records the rules of the last metadata
+	// policy PUT, as sent.
+	lastMetadataPolicyPutRules json.RawMessage
+	// metadataListStatus, when set, is the status GET /metadata-policies
+	// answers with instead of the list.
+	metadataListStatus int
 }
 
 func newFakeDlpServer() *fakeDlpServer {
@@ -166,6 +187,7 @@ func newFakeDlpServer() *fakeDlpServer {
 			},
 		},
 		lastEngineUpdate: map[string]json.RawMessage{},
+		metadataPolicies: map[string]*fakeDlpMetadataPolicy{},
 	}
 }
 
@@ -186,6 +208,8 @@ func (f *fakeDlpServer) handler() http.HandlerFunc {
 			f.handleCustomDetectionTypes(w, r)
 		case strings.HasPrefix(r.URL.Path, "/api/dlp/admin/v1/field-control-policies"):
 			f.handleFieldControlPolicies(w, r)
+		case strings.HasPrefix(r.URL.Path, "/api/dlp/admin/v1/metadata-policies"):
+			f.handleMetadataPolicies(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1554,7 +1578,7 @@ func (f *fakeDlpServer) handleFieldControlPolicies(w http.ResponseWriter, r *htt
 	case id == "" && r.Method == http.MethodGet:
 		items := make([]map[string]any, 0, len(f.fieldPolicies))
 		for _, p := range f.fieldPolicies {
-			items = append(items, fieldPolicyJSON(p))
+			items = append(items, f.fieldPolicyJSON(p))
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
 	case id == "" && r.Method == http.MethodPost:
@@ -1565,13 +1589,14 @@ func (f *fakeDlpServer) handleFieldControlPolicies(w http.ResponseWriter, r *htt
 			writeJSONMessage(w, http.StatusNotFound, fmt.Sprintf("field control policy %s not found", id))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(fieldPolicyJSON(p))
+		_ = json.NewEncoder(w).Encode(f.fieldPolicyJSON(p))
 	case id != "" && r.Method == http.MethodPut:
 		f.updateFieldControlPolicy(w, r, id)
 	case id != "" && r.Method == http.MethodDelete:
 		for i, p := range f.fieldPolicies {
 			if p.ID == id {
 				f.fieldPolicies = append(f.fieldPolicies[:i], f.fieldPolicies[i+1:]...)
+				delete(f.metadataPolicies, p.McpServerID)
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -1593,7 +1618,13 @@ func (f *fakeDlpServer) findFieldPolicy(id string) *fakeDlpFieldControlPolicy {
 	return nil
 }
 
-func fieldPolicyJSON(p *fakeDlpFieldControlPolicy) map[string]any {
+// fieldPolicyJSON renders a stored policy, its rule ids stripped when the
+// organization doesn't see them. Callers hold f.mu.
+func (f *fakeDlpServer) fieldPolicyJSON(p *fakeDlpFieldControlPolicy) map[string]any {
+	rules := p.Rules
+	if f.ruleIDsHidden {
+		rules = fakeStripRuleIDs(rules)
+	}
 	return map[string]any{
 		"id":            p.ID,
 		"org_id":        fakeDlpOrgID,
@@ -1601,7 +1632,7 @@ func fieldPolicyJSON(p *fakeDlpFieldControlPolicy) map[string]any {
 		"name":          p.Name,
 		"enabled":       p.Enabled,
 		"version":       p.Version,
-		"rules":         p.Rules,
+		"rules":         rules,
 		"created_by":    "svc-test",
 		"updated_by":    "svc-test",
 		"created_at":    fakeDlpTime,
@@ -1634,8 +1665,9 @@ func validateFieldControlRules(w http.ResponseWriter, rules json.RawMessage) boo
 		}
 		var direction string
 		_ = json.Unmarshal(rule["direction"], &direction)
-		if direction != "output" {
-			writeJSONMessage(w, http.StatusConflict, fmt.Sprintf("field control rule %d must use output direction", i))
+		if direction != "output" && direction != "input" && direction != "both" {
+			writeJSONMessage(w, http.StatusConflict,
+				fmt.Sprintf("field control rule %d direction must be output, input, or both", i))
 			return false
 		}
 	}
@@ -1679,14 +1711,23 @@ func (f *fakeDlpServer) upsertFieldControlPolicy(w http.ResponseWriter, r *http.
 	mcpServerID := strings.TrimSpace(body.McpServerID)
 	for _, p := range f.fieldPolicies {
 		if p.McpServerID == mcpServerID {
+			withIDs, ok := f.assignRuleIDs(w, rules, p.Rules)
+			if !ok {
+				return
+			}
 			p.Name = strings.TrimSpace(body.Name)
 			p.Enabled = enabled
-			p.Rules = rules
+			p.Rules = withIDs
 			p.Version++
+			f.syncMetadataPolicy(p)
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(fieldPolicyJSON(p))
+			_ = json.NewEncoder(w).Encode(f.fieldPolicyJSON(p))
 			return
 		}
+	}
+	rules, ok := f.assignRuleIDs(w, rules, nil)
+	if !ok {
+		return
 	}
 
 	f.nextFieldPolicyID++
@@ -1699,8 +1740,9 @@ func (f *fakeDlpServer) upsertFieldControlPolicy(w http.ResponseWriter, r *http.
 		Rules:       rules,
 	}
 	f.fieldPolicies = append(f.fieldPolicies, p)
+	f.syncMetadataPolicy(p)
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(fieldPolicyJSON(p))
+	_ = json.NewEncoder(w).Encode(f.fieldPolicyJSON(p))
 }
 
 // updateFieldControlPolicy applies presence-based partial-update semantics
@@ -1743,7 +1785,12 @@ func (f *fakeDlpServer) updateFieldControlPolicy(w http.ResponseWriter, r *http.
 		if !validateFieldControlRules(w, v) {
 			return
 		}
-		updated.Rules = v
+		f.lastFieldPolicyPutRules = v
+		withIDs, ok := f.assignRuleIDs(w, v, p.Rules)
+		if !ok {
+			return
+		}
+		updated.Rules = withIDs
 		bump = true
 	}
 	if bump {
@@ -1751,12 +1798,13 @@ func (f *fakeDlpServer) updateFieldControlPolicy(w http.ResponseWriter, r *http.
 	}
 
 	*p = updated
-	_ = json.NewEncoder(w).Encode(fieldPolicyJSON(p))
+	f.syncMetadataPolicy(p)
+	_ = json.NewEncoder(w).Encode(f.fieldPolicyJSON(p))
 }
 
 // seedFieldControlPolicy plants a policy out-of-band, as if another actor had
 // created it through the API.
-func (f *fakeDlpServer) seedFieldControlPolicy(mcpServerID, name string) *fakeDlpFieldControlPolicy {
+func (f *fakeDlpServer) seedFieldControlPolicy(mcpServerID, name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.nextFieldPolicyID++
@@ -1769,7 +1817,6 @@ func (f *fakeDlpServer) seedFieldControlPolicy(mcpServerID, name string) *fakeDl
 		Rules:       json.RawMessage("[]"),
 	}
 	f.fieldPolicies = append(f.fieldPolicies, p)
-	return p
 }
 
 // markFieldControlPolicyDeleted removes a stored policy out-of-band.
@@ -1780,6 +1827,7 @@ func (f *fakeDlpServer) markFieldControlPolicyDeleted(t *testing.T, id string) {
 	for i, p := range f.fieldPolicies {
 		if p.ID == id {
 			f.fieldPolicies = append(f.fieldPolicies[:i], f.fieldPolicies[i+1:]...)
+			delete(f.metadataPolicies, p.McpServerID)
 			return
 		}
 	}
