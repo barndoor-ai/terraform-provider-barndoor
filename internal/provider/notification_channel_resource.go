@@ -152,7 +152,9 @@ func (r *notificationChannelResource) Schema(_ context.Context, _ resource.Schem
 					"the platform rejects private, loopback, link-local and cloud-metadata targets.\n\n" +
 					"Changing it forces a new channel, because the API can't change a channel's URL in " +
 					"place. The new channel gets a new id and a new `signing_secret`, so anything that " +
-					"verifies deliveries with the old secret must be updated.",
+					"verifies deliveries with the old secret must be updated. Terraform deletes the old " +
+					"channel first by default; set `lifecycle { create_before_destroy = true }` to keep " +
+					"delivering if the new URL is rejected.",
 				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),

@@ -118,7 +118,7 @@ Read the live vocabulary from the platform rather than hardcoding it — the set
 **Write-only:** the API stores it as a secret and never returns it, so Terraform tracks the configured value and never refreshes it (out-of-band changes are not detected). Whether one is stored is observable via `has_workflow_url`.
 - `url` (String) Destination endpoint. **Required for `type = "webhook"`**, and forbidden on every other type. Must be `https` and must resolve to a public address — the platform rejects private, loopback, link-local and cloud-metadata targets.
 
-Changing it forces a new channel, because the API can't change a channel's URL in place. The new channel gets a new id and a new `signing_secret`, so anything that verifies deliveries with the old secret must be updated.
+Changing it forces a new channel, because the API can't change a channel's URL in place. The new channel gets a new id and a new `signing_secret`, so anything that verifies deliveries with the old secret must be updated. Terraform deletes the old channel first by default; set `lifecycle { create_before_destroy = true }` to keep delivering if the new URL is rejected.
 
 ### Read-Only
 
