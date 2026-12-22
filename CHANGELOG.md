@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+BUG FIXES:
+
+* resource/`barndoor_notification_channel`: changing `email_address`, `url` or `slack_channel_id` now replaces the channel. The API can't change those on an existing channel, so the update used to fail with "Provider produced inconsistent result after apply". A replaced `webhook` channel gets a new id and a new `signing_secret`. `enabled`, `label`, `teams_workflow_url` and `subscriptions` still change in place.
+
 ## 0.13.0 (2026-12-14)
 
 FEATURES:

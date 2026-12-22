@@ -313,3 +313,226 @@ func TestNotificationChannelResource_recreatesAfterOutOfBandDelete(t *testing.T)
 		},
 	})
 }
+
+// The API ignores email_address, url and slack_channel_id on an edit by id, so
+// changing one can't happen in place: the provider must plan a replacement.
+// An in-place update would leave the old destination on the server and fail
+// the apply with "Provider produced inconsistent result after apply". The fake
+// ignores those fields on an edit exactly as the API does, so this test fails
+// if the replacement is ever dropped.
+func TestNotificationChannelResource_destinationChangeForcesReplace(t *testing.T) {
+	cases := []struct {
+		name     string
+		attr     string
+		before   string
+		after    string
+		config   func(dest string) string
+		isSecret bool
+	}{
+		{
+			name:   "webhook url",
+			attr:   "url",
+			before: "https://hooks.example.com/before",
+			after:  "https://hooks.example.com/after",
+			config: func(dest string) string {
+				return fmt.Sprintf(`
+resource "barndoor_notification_channel" "test" {
+  type          = "webhook"
+  url           = %q
+  subscriptions = ["break_glass_used"]
+}
+`, dest)
+			},
+			isSecret: true,
+		},
+		{
+			name:   "email address",
+			attr:   "email_address",
+			before: "ops@example.com",
+			after:  "security@example.com",
+			config: func(dest string) string {
+				return fmt.Sprintf(`
+resource "barndoor_notification_channel" "test" {
+  type          = "email"
+  email_address = %q
+  subscriptions = ["connection_broken"]
+}
+`, dest)
+			},
+		},
+		{
+			name:   "slack channel id",
+			attr:   "slack_channel_id",
+			before: "C0000000001",
+			after:  "C0000000002",
+			config: func(dest string) string {
+				return fmt.Sprintf(`
+resource "barndoor_notification_channel" "test" {
+  type             = "slack"
+  label            = "#alerts"
+  slack_channel_id = %q
+  subscriptions    = ["break_glass_used"]
+}
+`, dest)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupChannelTest(t)
+
+			var beforeID, beforeSecret string
+
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{
+						Config: tc.config(tc.before),
+						Check: func(s *terraform.State) error {
+							rs := s.RootModule().Resources[channelResourceName]
+							beforeID = rs.Primary.Attributes["id"]
+							beforeSecret = rs.Primary.Attributes["signing_secret"]
+							return nil
+						},
+					},
+					{
+						Config: tc.config(tc.after),
+						ConfigPlanChecks: resource.ConfigPlanChecks{
+							PreApply: []plancheck.PlanCheck{
+								plancheck.ExpectResourceAction(channelResourceName, plancheck.ResourceActionDestroyBeforeCreate),
+							},
+						},
+						Check: resource.ComposeAggregateTestCheckFunc(
+							resource.TestCheckResourceAttr(channelResourceName, tc.attr, tc.after),
+							func(s *terraform.State) error {
+								rs := s.RootModule().Resources[channelResourceName]
+								if got := rs.Primary.Attributes["id"]; got == beforeID {
+									return fmt.Errorf("%s change kept channel id %q; want a new channel", tc.attr, got)
+								}
+								if !tc.isSecret {
+									return nil
+								}
+								// The new webhook channel gets its own signing secret.
+								got := rs.Primary.Attributes["signing_secret"]
+								if got == "" || got == beforeSecret {
+									return fmt.Errorf("replacement webhook signing_secret = %q, want a new secret (old %q)", got, beforeSecret)
+								}
+								return nil
+							},
+						),
+					},
+					{
+						Config:   tc.config(tc.after),
+						PlanOnly: true,
+					},
+				},
+			})
+		})
+	}
+}
+
+// The fields the API does edit by id keep updating in place: a Slack label,
+// and a Teams label and workflow URL. Rotating the Teams URL in place matters,
+// since that URL is a secret users rotate.
+func TestNotificationChannelResource_editableFieldsUpdateInPlace(t *testing.T) {
+	slackConfig := func(label string) string {
+		return fmt.Sprintf(`
+resource "barndoor_notification_channel" "test" {
+  type             = "slack"
+  label            = %q
+  slack_channel_id = "C0000000001"
+  subscriptions    = ["break_glass_used"]
+}
+`, label)
+	}
+	teamsConfig := func(label, workflowURL string) string {
+		return fmt.Sprintf(`
+resource "barndoor_notification_channel" "test" {
+  type               = "teams"
+  label              = %q
+  teams_workflow_url = %q
+  subscriptions      = ["break_glass_used"]
+}
+`, label, workflowURL)
+	}
+
+	t.Run("slack label", func(t *testing.T) {
+		setupChannelTest(t)
+		var beforeID string
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: slackConfig("#alerts"),
+					Check: func(s *terraform.State) error {
+						beforeID = s.RootModule().Resources[channelResourceName].Primary.Attributes["id"]
+						return nil
+					},
+				},
+				{
+					Config: slackConfig("#security-alerts"),
+					ConfigPlanChecks: resource.ConfigPlanChecks{
+						PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction(channelResourceName, plancheck.ResourceActionUpdate),
+						},
+					},
+					Check: resource.ComposeAggregateTestCheckFunc(
+						resource.TestCheckResourceAttr(channelResourceName, "label", "#security-alerts"),
+						func(s *terraform.State) error {
+							if got := s.RootModule().Resources[channelResourceName].Primary.Attributes["id"]; got != beforeID {
+								return fmt.Errorf("label change replaced the channel: id %q -> %q", beforeID, got)
+							}
+							return nil
+						},
+					),
+				},
+			},
+		})
+	})
+
+	t.Run("teams label and workflow url", func(t *testing.T) {
+		fake := setupChannelTest(t)
+		const newURL = "https://example.webhook.office.com/workflows/rotated"
+		var beforeID string
+		resource.UnitTest(t, resource.TestCase{
+			ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+			Steps: []resource.TestStep{
+				{
+					Config: teamsConfig("Security Ops", "https://example.webhook.office.com/workflows/original"),
+					Check: func(s *terraform.State) error {
+						beforeID = s.RootModule().Resources[channelResourceName].Primary.Attributes["id"]
+						return nil
+					},
+				},
+				{
+					Config: teamsConfig("Security Operations", newURL),
+					ConfigPlanChecks: resource.ConfigPlanChecks{
+						PreApply: []plancheck.PlanCheck{
+							plancheck.ExpectResourceAction(channelResourceName, plancheck.ResourceActionUpdate),
+						},
+					},
+					Check: resource.ComposeAggregateTestCheckFunc(
+						resource.TestCheckResourceAttr(channelResourceName, "label", "Security Operations"),
+						resource.TestCheckResourceAttr(channelResourceName, "has_workflow_url", "true"),
+						func(s *terraform.State) error {
+							if got := s.RootModule().Resources[channelResourceName].Primary.Attributes["id"]; got != beforeID {
+								return fmt.Errorf("teams edit replaced the channel: id %q -> %q", beforeID, got)
+							}
+							var sent string
+							_ = json.Unmarshal(fake.lastPutBody(t)["teams_workflow_url"], &sent)
+							if sent != newURL {
+								return fmt.Errorf("teams_workflow_url sent on update = %q, want %q", sent, newURL)
+							}
+							return nil
+						},
+					),
+				},
+				{
+					Config:   teamsConfig("Security Operations", newURL),
+					PlanOnly: true,
+				},
+			},
+		})
+	})
+}
