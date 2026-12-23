@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // --- in-process fake notification-service ------------------------------------
@@ -233,13 +234,14 @@ func (f *fakeChannelServer) upsert(w http.ResponseWriter, r *http.Request) {
 	}
 
 	f.nextID++
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	ch := &notificationChannelResponse{
 		ID:            fmt.Sprintf("chan-%d", f.nextID),
 		Type:          chType,
 		Enabled:       enabled,
 		Subscriptions: subs,
-		CreatedAt:     "2026-08-28T00:00:00Z",
-		UpdatedAt:     "2026-08-28T00:00:00Z",
+		CreatedAt:     now,
+		UpdatedAt:     now,
 	}
 	applyDestinationFields(ch, body)
 	f.channels[ch.ID] = ch

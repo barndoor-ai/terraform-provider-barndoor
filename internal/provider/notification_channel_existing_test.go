@@ -5,11 +5,13 @@ package provider
 
 import (
 	"fmt"
+	"net/http"
 	"reflect"
 	"regexp"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
@@ -76,6 +78,20 @@ resource "barndoor_notification_channel" "test" {
 resource "barndoor_notification_channel" "test" {
   type          = "email"
   email_address = "ops@EXAMPLE.com"
+  subscriptions = ["connection_broken"]
+}
+`,
+		},
+		{
+			// The API lowercases a role mailbox such as security@.
+			name: "email with a differently cased role mailbox",
+			existing: notificationChannelResponse{
+				Type: channelTypeEmail, Enabled: false, EmailAddress: strPtr("security@example.com"), Subscriptions: subs,
+			},
+			config: `
+resource "barndoor_notification_channel" "test" {
+  type          = "email"
+  email_address = "Security@example.com"
   subscriptions = ["connection_broken"]
 }
 `,
@@ -253,8 +269,14 @@ func TestSameChannelDestination(t *testing.T) {
 	}{
 		{channelTypeEmail, "ops@example.com", "ops@example.com", true},
 		{channelTypeEmail, "ops@EXAMPLE.com", "ops@example.com", true},
-		// The API keeps the local part's case, so these are different channels.
+		{channelTypeEmail, " ops@example.com\t", "ops@example.com", true},
+		{channelTypeEmail, "Ops Team <ops@example.com>", "ops@example.com", true},
+		// Role mailboxes are case-insensitive.
+		{channelTypeEmail, "Security@example.com", "security@example.com", true},
+		{channelTypeEmail, "NOC@example.com", "noc@example.com", true},
+		// Any other local part keeps its case, so these are different channels.
 		{channelTypeEmail, "Ops@example.com", "ops@example.com", false},
+		{channelTypeEmail, "Securityteam@example.com", "securityteam@example.com", false},
 		{channelTypeEmail, "ops@example.com", "security@example.com", false},
 		{channelTypeWebhook, "https://hooks.example.com/a", "https://hooks.example.com/a", true},
 		// URLs and Slack channel ids are compared exactly, as the API does.
@@ -266,5 +288,41 @@ func TestSameChannelDestination(t *testing.T) {
 		if got := sameChannelDestination(tc.chType, tc.a, tc.b); got != tc.want {
 			t.Errorf("sameChannelDestination(%s, %q, %q) = %v, want %v", tc.chType, tc.a, tc.b, got, tc.want)
 		}
+	}
+}
+
+func TestTeamsTakeoverWarning(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		ch   notificationChannelResponse
+		want bool
+	}{
+		{"existing teams channel", notificationChannelResponse{Type: channelTypeTeams, CreatedAt: "2026-01-01T00:00:00Z"}, true},
+		{"new teams channel", notificationChannelResponse{Type: channelTypeTeams, CreatedAt: "2026-12-23T11:59:59.5Z"}, false},
+		{"old channel of another type", notificationChannelResponse{Type: channelTypeSlack, CreatedAt: "2026-01-01T00:00:00Z"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, got := teamsTakeoverWarning(&tc.ch, now)
+			if got != tc.want {
+				t.Fatalf("warning = %v, want %v", got, tc.want)
+			}
+			if got && d.Severity() != diag.SeverityWarning {
+				t.Errorf("severity = %v, want a warning", d.Severity())
+			}
+		})
+	}
+}
+
+func TestResponseTime(t *testing.T) {
+	fallback := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	h := http.Header{}
+	h.Set("Date", "Wed, 23 Dec 2026 12:00:00 GMT")
+	if got, want := responseTime(h, fallback), time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC); !got.Equal(want) {
+		t.Errorf("responseTime = %v, want the Date header %v", got, want)
+	}
+	if got := responseTime(http.Header{}, fallback); !got.Equal(fallback) {
+		t.Errorf("responseTime without Date = %v, want the fallback %v", got, fallback)
 	}
 }

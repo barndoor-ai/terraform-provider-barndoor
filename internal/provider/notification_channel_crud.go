@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -134,19 +135,47 @@ func (r *notificationChannelResource) findChannelByID(
 }
 
 // creationClockSkew is how far a channel's created_at may predate the create
-// request before it counts as an existing channel, allowing for a difference
-// between this machine's clock and the platform's.
+// response before it counts as an existing channel, allowing for a difference
+// between the clocks involved.
 const creationClockSkew = 5 * time.Minute
 
 // channelCreatedBeforeRequest reports whether createdAt is clearly earlier
-// than requestStart, i.e. the create returned a channel that already existed.
+// than requestTime, i.e. the create returned a channel that already existed.
 // A timestamp without an offset, or one that doesn't parse, reports false.
-func channelCreatedBeforeRequest(createdAt string, requestStart time.Time) bool {
+func channelCreatedBeforeRequest(createdAt string, requestTime time.Time) bool {
 	t, err := time.Parse(time.RFC3339Nano, createdAt)
 	if err != nil {
 		return false
 	}
-	return t.Before(requestStart.Add(-creationClockSkew))
+	return t.Before(requestTime.Add(-creationClockSkew))
+}
+
+// responseTime is the platform's clock at the time of a response, from its
+// Date header, so comparing it with a created_at doesn't depend on this
+// machine's clock. It falls back to fallback when the header is missing.
+func responseTime(h http.Header, fallback time.Time) time.Time {
+	if t, err := http.ParseTime(h.Get("Date")); err == nil {
+		return t
+	}
+	return fallback
+}
+
+// teamsTakeoverWarning returns a warning when a teams create returned a
+// channel created well before the response: the platform matched the
+// workflow URL to an existing channel. A teams channel can't be checked before
+// the create, because the API never returns its workflow URL.
+func teamsTakeoverWarning(ch *notificationChannelResponse, responseAt time.Time) (diag.Diagnostic, bool) {
+	if ch.Type != channelTypeTeams || !channelCreatedBeforeRequest(ch.CreatedAt, responseAt) {
+		return nil, false
+	}
+	return diag.NewWarningDiagnostic(
+		"Took over an existing notification channel",
+		fmt.Sprintf("A teams channel with this teams_workflow_url already existed (id %s, created %s), and "+
+			"the platform returned it instead of creating a new one. Terraform now manages it: this apply "+
+			"set its label, enabled flag and subscriptions, and destroying this resource deletes it. If it "+
+			"shouldn't be managed here, run `terraform state rm <address>` and use a different workflow URL.",
+			ch.ID, ch.CreatedAt),
+	), true
 }
 
 // plannedDestination is the attribute a create is deduplicated on, or null for
@@ -175,19 +204,45 @@ func responseDestination(ch *notificationChannelResponse) *string {
 	return nil
 }
 
+// roleMailboxes are the RFC 2142 mailbox names whose case the API ignores: it
+// stores an address with one of these local parts lowercased.
+var roleMailboxes = map[string]bool{
+	"info": true, "marketing": true, "sales": true, "support": true,
+	"abuse": true, "noc": true, "security": true,
+	"postmaster": true, "hostmaster": true, "usenet": true, "news": true,
+	"webmaster": true, "www": true, "uucp": true, "ftp": true,
+}
+
+// normalizeEmailForMatch approximates how the API normalizes an email address
+// before matching it: surrounding whitespace and a `Name <...>` wrapper are
+// dropped, the domain is lowercased, a role mailbox's local part is lowercased,
+// and any other local part keeps its case.
+func normalizeEmailForMatch(addr string) string {
+	addr = strings.TrimFunc(addr, unicode.IsSpace)
+	if strings.HasSuffix(addr, ">") {
+		if i := strings.LastIndexByte(addr, '<'); i >= 0 {
+			addr = strings.TrimFunc(addr[i+1:len(addr)-1], unicode.IsSpace)
+		}
+	}
+	at := strings.LastIndexByte(addr, '@')
+	if at < 0 {
+		return addr
+	}
+	local, domain := addr[:at], strings.ToLower(addr[at+1:])
+	if roleMailboxes[strings.ToLower(local)] {
+		local = strings.ToLower(local)
+	}
+	return local + "@" + domain
+}
+
 // sameChannelDestination reports whether the API treats two destinations of
-// chType as the same channel. It stores an email address with its domain
-// lowercased and its local part as given, and compares URLs and Slack channel
-// ids exactly.
+// chType as the same channel. Email addresses are compared after
+// normalizeEmailForMatch; URLs and Slack channel ids exactly, as the API does.
 func sameChannelDestination(chType, a, b string) bool {
 	if chType != channelTypeEmail {
 		return a == b
 	}
-	ai, bi := strings.LastIndexByte(a, '@'), strings.LastIndexByte(b, '@')
-	if ai < 0 || bi < 0 {
-		return a == b
-	}
-	return a[:ai] == b[:bi] && strings.EqualFold(a[ai+1:], b[bi+1:])
+	return normalizeEmailForMatch(a) == normalizeEmailForMatch(b)
 }
 
 // findChannelByDestination returns the channel that a create of plan would be
@@ -250,10 +305,10 @@ func (r *notificationChannelResource) Create(ctx context.Context, req resource.C
 		return
 	}
 
-	requestStart := time.Now()
 	var ch notificationChannelResponse
-	if err := doJSON(ctx, r.client, http.MethodPut, channelsPath,
-		buildChannelWriteRequest(&plan, false), &ch); err != nil {
+	headers, err := doJSONWithHeaders(ctx, r.client, http.MethodPut, channelsPath,
+		buildChannelWriteRequest(&plan, false), &ch)
+	if err != nil {
 		addChannelAPIError(&resp.Diagnostics, "create the notification channel", err)
 		return
 	}
@@ -276,18 +331,8 @@ func (r *notificationChannelResource) Create(ctx context.Context, req resource.C
 		return
 	}
 
-	// A teams channel can't be checked beforehand, because the API never
-	// returns its workflow URL. A creation time well before this request means
-	// the platform matched the URL to an existing channel.
-	if ch.Type == channelTypeTeams && channelCreatedBeforeRequest(ch.CreatedAt, requestStart) {
-		resp.Diagnostics.AddWarning(
-			"Took over an existing notification channel",
-			fmt.Sprintf("A teams channel with this teams_workflow_url already existed (id %s, created %s), and "+
-				"the platform returned it instead of creating a new one. Terraform now manages it: this apply "+
-				"set its label, enabled flag and subscriptions, and destroying this resource deletes it. If it "+
-				"shouldn't be managed here, run `terraform state rm <address>` and use a different workflow URL.",
-				ch.ID, ch.CreatedAt),
-		)
+	if warning, ok := teamsTakeoverWarning(&ch, responseTime(headers, time.Now())); ok {
+		resp.Diagnostics.Append(warning)
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, applyChannelResponse(&ch, &plan, ch.SigningSecret))...)
