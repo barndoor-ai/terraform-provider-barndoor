@@ -216,7 +216,7 @@ func TestNotificationChannelResource_webhookCreatedConcurrentlyIsRefused(t *test
 // the existing channel is managed from then on.
 func TestNotificationChannelResource_teamsExistingURLIsTakenOver(t *testing.T) {
 	fake := setupChannelTest(t)
-	const url = "https://example.webhook.office.com/workflows/x"
+	const url = "https://example.webhook.office.com/workflows/x/triggers/manual/paths/invoke?api-version=1&sp=%2Ftriggers%2Fmanual%2Frun&sig=abc"
 	seedExistingChannel(fake, notificationChannelResponse{
 		Type: channelTypeTeams, Enabled: true, Label: strPtr("Ops"), HasWorkflowURL: true,
 	})

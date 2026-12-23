@@ -116,19 +116,19 @@ func (f *fakeChannelServer) nextSecret() string {
 
 // naturalIdentity returns the dedup key for a channel type, mirroring the API.
 func naturalIdentity(chType string, body map[string]json.RawMessage) string {
-	var key string
-	switch chType {
-	case channelTypeEmail:
-		key = string(body["email_address"])
-	case channelTypeWebhook:
-		key = string(body["url"])
-	case channelTypeSlack:
-		key = string(body["slack_channel_id"])
-	case channelTypeTeams:
-		key = string(body["teams_workflow_url"])
-	default:
+	field := map[string]string{
+		channelTypeEmail:   "email_address",
+		channelTypeWebhook: "url",
+		channelTypeSlack:   "slack_channel_id",
+		channelTypeTeams:   "teams_workflow_url",
+	}[chType]
+	if field == "" {
 		return ""
 	}
+	// Decode rather than compare raw JSON: the encoder escapes characters
+	// such as & in URLs.
+	var key string
+	_ = json.Unmarshal(body[field], &key)
 	return chType + "|" + key
 }
 
@@ -284,7 +284,7 @@ func (f *fakeChannelServer) naturalIdentityOf(ch *notificationChannelResponse) s
 		if p == nil {
 			return ""
 		}
-		return fmt.Sprintf("%q", *p)
+		return *p
 	}
 	switch ch.Type {
 	case channelTypeEmail:

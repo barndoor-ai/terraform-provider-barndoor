@@ -294,9 +294,11 @@ func (r *notificationChannelResource) Create(ctx context.Context, req resource.C
 	if existing, found := r.findChannelByDestination(ctx, &plan, &resp.Diagnostics); found {
 		resp.Diagnostics.AddError(
 			"Notification channel already exists",
-			fmt.Sprintf("A %s channel with this destination already exists (id %s). Creating it again would "+
-				"take over that channel and replace its settings, so nothing was changed.\n\n%s\n\n"+
-				"Or use a different destination, or delete the existing channel first.",
+			fmt.Sprintf("An existing %s channel already has this destination (id %s). Creating it again "+
+				"would take over that channel and replace its settings, so nothing was changed.\n\n%s\n\n"+
+				"Or use a different destination, or delete the existing channel first. If this resource "+
+				"was renamed or moved in this configuration, add a `moved` block, or run apply again once "+
+				"the old resource is destroyed.",
 				existing.Type, existing.ID, importInstructions(existing.ID)),
 		)
 		return
