@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+BUG FIXES:
+
+* resource/`barndoor_notification_channel`: creating a channel whose `email_address`, `url` or `slack_channel_id` already has a channel, for example one set up in the Barndoor app, now fails before anything is changed, and gives the existing channel's id to import. It used to take over that channel, replacing its `enabled` flag, `label` and subscriptions, so a later `terraform destroy` deleted it. Webhook channels already failed, but only after those settings had been replaced. A `teams` channel can't be checked beforehand, because the platform never returns its workflow URL; creating one with an existing channel's `teams_workflow_url` still takes that channel over, and the provider now warns when the channel it gets back was created more than five minutes earlier.
+
 ## 0.13.0 (2026-12-14)
 
 FEATURES:
