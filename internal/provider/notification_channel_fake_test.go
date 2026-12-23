@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // --- in-process fake notification-service ------------------------------------
@@ -35,9 +36,11 @@ import (
 // Behaviours modelled from the BCP-3758 contract, chosen as the ones the
 // provider can get wrong:
 //
-//   - the write path is an idempotent UPSERT on natural identity (webhook by
-//     url), so a create against an existing url returns the existing channel
-//     with NO signing_secret;
+//   - the write path is an idempotent UPSERT on natural identity (email by
+//     address, webhook by url, slack by channel id, teams by workflow URL), so
+//     a create against an existing destination returns the existing channel,
+//     with its enabled flag, label and subscriptions overwritten, and NO
+//     signing_secret;
 //   - an upsert that carries an id edits that channel, but only its enabled,
 //     label, Teams URL and subscriptions: email_address, url and
 //     slack_channel_id are ignored, so the response echoes the old value;
@@ -60,12 +63,23 @@ type fakeChannelServer struct {
 	// rotateCalls counts regenerate-secret calls, so a test can prove a
 	// rotation happened (or did not).
 	rotateCalls int
+
+	// teamsURLs holds each teams channel's workflow URL. The API never returns
+	// it, but dedups a create on it.
+	teamsURLs map[string]string
+	// hiddenFromList leaves channels out of list responses, so a test can make
+	// a channel appear between the provider's list and its create.
+	hiddenFromList map[string]bool
 }
 
 const fakeChannelOrgID = "11111111-1111-1111-1111-111111111111"
 
 func newFakeChannelServer() *fakeChannelServer {
-	return &fakeChannelServer{channels: map[string]*notificationChannelResponse{}}
+	return &fakeChannelServer{
+		channels:       map[string]*notificationChannelResponse{},
+		teamsURLs:      map[string]string{},
+		hiddenFromList: map[string]bool{},
+	}
 }
 
 func setupChannelTest(t *testing.T) *fakeChannelServer {
@@ -105,18 +119,19 @@ func (f *fakeChannelServer) nextSecret() string {
 
 // naturalIdentity returns the dedup key for a channel type, mirroring the API.
 func naturalIdentity(chType string, body map[string]json.RawMessage) string {
-	var key string
-	switch chType {
-	case channelTypeEmail:
-		key = string(body["email_address"])
-	case channelTypeWebhook:
-		key = string(body["url"])
-	case channelTypeSlack:
-		key = string(body["slack_channel_id"])
-	default:
-		// teams has no non-secret natural identity; treat every create as new.
+	field := map[string]string{
+		channelTypeEmail:   "email_address",
+		channelTypeWebhook: "url",
+		channelTypeSlack:   "slack_channel_id",
+		channelTypeTeams:   "teams_workflow_url",
+	}[chType]
+	if field == "" {
 		return ""
 	}
+	// Decode rather than compare raw JSON: the encoder escapes characters
+	// such as & in URLs.
+	var key string
+	_ = json.Unmarshal(body[field], &key)
 	return chType + "|" + key
 }
 
@@ -198,6 +213,11 @@ func (f *fakeChannelServer) upsert(w http.ResponseWriter, r *http.Request) {
 		// URL and subscriptions. email_address, url and slack_channel_id are
 		// accepted but ignored, so the response still carries the old value.
 		applyEditableFields(ch, body)
+		if raw, present := body["teams_workflow_url"]; present && ch.Type == channelTypeTeams {
+			var v string
+			_ = json.Unmarshal(raw, &v)
+			f.teamsURLs[ch.ID] = v
+		}
 		// An edit is never a reveal.
 		f.writeChannel(w, ch, nil)
 		return
@@ -206,9 +226,17 @@ func (f *fakeChannelServer) upsert(w http.ResponseWriter, r *http.Request) {
 	// Create-or-dedup on natural identity.
 	if key := naturalIdentity(chType, body); key != "" {
 		for _, ch := range f.channels {
-			if naturalIdentityOf(ch) == key {
+			if f.naturalIdentityOf(ch) == key {
+				// Like the API, the matched channel takes the request's
+				// enabled flag, label and subscriptions.
 				ch.Enabled = enabled
 				ch.Subscriptions = subs
+				ch.Label = nil
+				if raw, present := body["label"]; present {
+					var v string
+					_ = json.Unmarshal(raw, &v)
+					ch.Label = &v
+				}
 				// Dedup path: existing channel, NO secret reveal.
 				f.writeChannel(w, ch, nil)
 				return
@@ -217,13 +245,14 @@ func (f *fakeChannelServer) upsert(w http.ResponseWriter, r *http.Request) {
 	}
 
 	f.nextID++
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	ch := &notificationChannelResponse{
 		ID:            fmt.Sprintf("chan-%d", f.nextID),
 		Type:          chType,
 		Enabled:       enabled,
 		Subscriptions: subs,
-		CreatedAt:     "2026-08-28T00:00:00Z",
-		UpdatedAt:     "2026-08-28T00:00:00Z",
+		CreatedAt:     now,
+		UpdatedAt:     now,
 	}
 	applyDestinationFields(ch, body)
 	f.channels[ch.ID] = ch
@@ -235,7 +264,10 @@ func (f *fakeChannelServer) upsert(w http.ResponseWriter, r *http.Request) {
 		revealed = &s
 	}
 	if chType == channelTypeTeams {
-		if _, present := body["teams_workflow_url"]; present {
+		if raw, present := body["teams_workflow_url"]; present {
+			var v string
+			_ = json.Unmarshal(raw, &v)
+			f.teamsURLs[ch.ID] = v
 			ch.HasWorkflowURL = true
 		}
 	}
@@ -274,12 +306,12 @@ func applyEditableFields(ch *notificationChannelResponse, body map[string]json.R
 	}
 }
 
-func naturalIdentityOf(ch *notificationChannelResponse) string {
+func (f *fakeChannelServer) naturalIdentityOf(ch *notificationChannelResponse) string {
 	deref := func(p *string) string {
 		if p == nil {
 			return ""
 		}
-		return fmt.Sprintf("%q", *p)
+		return *p
 	}
 	switch ch.Type {
 	case channelTypeEmail:
@@ -288,6 +320,10 @@ func naturalIdentityOf(ch *notificationChannelResponse) string {
 		return ch.Type + "|" + deref(ch.URL)
 	case channelTypeSlack:
 		return ch.Type + "|" + deref(ch.SlackChannelID)
+	case channelTypeTeams:
+		if u, ok := f.teamsURLs[ch.ID]; ok {
+			return ch.Type + "|" + deref(&u)
+		}
 	}
 	return ""
 }
@@ -303,7 +339,10 @@ func (f *fakeChannelServer) writeChannel(w http.ResponseWriter, ch *notification
 
 func (f *fakeChannelServer) list(w http.ResponseWriter) {
 	resp := notificationChannelListResponse{Data: make([]notificationChannelResponse, 0, len(f.channels))}
-	for _, ch := range f.channels {
+	for id, ch := range f.channels {
+		if f.hiddenFromList[id] {
+			continue
+		}
 		out := *ch
 		// A list read is NEVER the reveal.
 		out.SigningSecret = nil
@@ -354,4 +393,24 @@ func (f *fakeChannelServer) rotations() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.rotateCalls
+}
+
+// putCount returns how many upsert requests the fake has received.
+func (f *fakeChannelServer) putCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.putBodies)
+}
+
+// snapshot returns a copy of a stored channel, or nil when it does not exist.
+func (f *fakeChannelServer) snapshot(id string) *notificationChannelResponse {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ch, ok := f.channels[id]
+	if !ok {
+		return nil
+	}
+	out := *ch
+	out.Subscriptions = append([]notificationSubscriptionBody(nil), ch.Subscriptions...)
+	return &out
 }

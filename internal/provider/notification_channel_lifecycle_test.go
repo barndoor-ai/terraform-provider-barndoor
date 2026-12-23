@@ -6,7 +6,6 @@ package provider
 import (
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -257,31 +256,6 @@ resource "barndoor_notification_channel" "test" {
 	if len(subs) != 0 {
 		t.Errorf("subscriptions = %v, want an empty list", subs)
 	}
-}
-
-// A create whose destination already exists hits the API's upsert-dedup path
-// and returns the existing channel with NO secret. Adopting it silently would
-// leave the practitioner without a secret they may depend on, so it must be an
-// actionable error directing them to import.
-func TestNotificationChannelResource_existingChannelSurfacesImportError(t *testing.T) {
-	fake := setupChannelTest(t)
-
-	// Pre-seed a webhook channel on the same URL.
-	url := "https://hooks.example.com/barndoor"
-	fake.channels["chan-existing"] = &notificationChannelResponse{
-		ID: "chan-existing", Type: channelTypeWebhook, Enabled: true,
-		URL: &url, HasSigningSecret: true,
-	}
-
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		Steps: []resource.TestStep{
-			{
-				Config:      webhookChannelConfig(`["break_glass_used"]`, ""),
-				ExpectError: regexp.MustCompile(`already exists|terraform import`),
-			},
-		},
-	})
 }
 
 // Deleting out-of-band must be detected on refresh and re-created, not error.
