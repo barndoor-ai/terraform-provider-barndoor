@@ -326,3 +326,71 @@ func TestResponseTime(t *testing.T) {
 		t.Errorf("responseTime without Date = %v, want the fallback %v", got, fallback)
 	}
 }
+
+// Changing a destination replaces the channel, and the replacement's create
+// goes through the same check: moving onto a destination another channel
+// already has is refused, without sending a create and without touching the
+// other channel. With create_before_destroy the old channel also survives;
+// with the default order Terraform has already destroyed it.
+func TestNotificationChannelResource_replaceOntoExistingDestinationRefused(t *testing.T) {
+	config := func(address, lifecycle string) string {
+		return fmt.Sprintf(`
+resource "barndoor_notification_channel" "test" {
+  type          = "email"
+  email_address = %q
+  subscriptions = ["connection_broken"]
+%s}
+`, address, lifecycle)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		lifecycle   string
+		oldSurvives bool
+	}{
+		{name: "destroy before create", lifecycle: ""},
+		{name: "create before destroy", lifecycle: "  lifecycle {\n    create_before_destroy = true\n  }\n", oldSurvives: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := setupChannelTest(t)
+			seedExistingChannel(fake, notificationChannelResponse{
+				Type: channelTypeEmail, Enabled: false, EmailAddress: strPtr("security@example.com"),
+				Subscriptions: []notificationSubscriptionBody{{AlertType: "policy_changed"}},
+			})
+			before := fake.snapshot(existingChannelID)
+			var ownID string
+
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Steps: []resource.TestStep{
+					{
+						Config: config("ops@example.com", tc.lifecycle),
+						Check: func(s *terraform.State) error {
+							ownID = s.RootModule().Resources[channelResourceName].Primary.ID
+							return nil
+						},
+					},
+					{
+						Config: config("security@example.com", tc.lifecycle),
+						ExpectError: regexp.MustCompile(
+							`(?s)Notification channel already exists.*terraform import <address>\s+` + existingChannelID),
+					},
+					{
+						// Inspect the server right after the refused apply,
+						// before anything else runs.
+						PreConfig: func() {
+							if n := fake.putCount(); n != 1 {
+								t.Errorf("%d create/update requests were sent; want only the first create", n)
+							}
+							assertChannelUnchanged(t, fake, before)
+							if survived := fake.snapshot(ownID) != nil; survived != tc.oldSurvives {
+								t.Errorf("old channel %s survived = %v, want %v", ownID, survived, tc.oldSurvives)
+							}
+						},
+						Config: config("ops@example.com", tc.lifecycle),
+					},
+				},
+			})
+		})
+	}
+}

@@ -63,10 +63,11 @@ func NewNotificationChannelResource() resource.Resource {
 //
 // The API's write path is an idempotent upsert keyed on each type's natural
 // identity (`email` by address, `webhook` by URL, `slack` by channel id). This
-// resource nonetheless tracks the server-assigned id and edits by id, so a
-// change to the destination is an authoritative update of THIS channel rather
-// than a silent create of a second one — except where the API cannot express
-// that, noted per-attribute below. Create refuses a destination that already
+// resource tracks the server-assigned id and edits by id, so an update changes
+// THIS channel rather than silently creating a second one. An edit by id can
+// only change `enabled`, `label`, the Teams URL and the subscriptions: the API
+// ignores `email_address`, `url` and `slack_channel_id` there, so changing one
+// of those replaces the channel. Create refuses a destination that already
 // has a channel instead of letting the upsert take it over.
 type notificationChannelResource struct {
 	client *client.Client
@@ -143,19 +144,31 @@ func (r *notificationChannelResource) Schema(_ context.Context, _ resource.Schem
 			"email_address": schema.StringAttribute{
 				MarkdownDescription: "Destination address. **Required for `type = \"email\"`**, and forbidden " +
 					"on every other type. Any deliverable address — a team alias or ticketing inbox, not " +
-					"necessarily a platform user.",
+					"necessarily a platform user. Changing it forces a new channel, because the API can't " +
+					"change a channel's address in place.",
 				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
+				},
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
 				},
 			},
 			"url": schema.StringAttribute{
 				MarkdownDescription: "Destination endpoint. **Required for `type = \"webhook\"`**, and " +
 					"forbidden on every other type. Must be `https` and must resolve to a public address — " +
-					"the platform rejects private, loopback, link-local and cloud-metadata targets.",
+					"the platform rejects private, loopback, link-local and cloud-metadata targets.\n\n" +
+					"Changing it forces a new channel, because the API can't change a channel's URL in " +
+					"place. The new channel gets a new id and a new `signing_secret`, so anything that " +
+					"verifies deliveries with the old secret must be updated. Terraform deletes the old " +
+					"channel first by default; set `lifecycle { create_before_destroy = true }` to keep " +
+					"delivering if the new URL is rejected.",
 				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
+				},
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
 				},
 			},
 			"label": schema.StringAttribute{
@@ -170,10 +183,15 @@ func (r *notificationChannelResource) Schema(_ context.Context, _ resource.Schem
 			"slack_channel_id": schema.StringAttribute{
 				MarkdownDescription: "Slack channel id (not its name). **Required for `type = \"slack\"`**, " +
 					"and forbidden on every other type. The organization's Slack app must already be " +
-					"installed — that is an interactive consent flow and is not manageable through this API.",
+					"installed — that is an interactive consent flow and is not manageable through this API. " +
+					"Changing it forces a new channel, because the API can't move a channel to another " +
+					"Slack channel in place; `label` changes in place.",
 				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
+				},
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
 				},
 			},
 			"teams_workflow_url": schema.StringAttribute{

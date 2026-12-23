@@ -107,7 +107,7 @@ resource "barndoor_notification_channel" "paused" {
 
 ### Optional
 
-- `email_address` (String) Destination address. **Required for `type = "email"`**, and forbidden on every other type. Any deliverable address — a team alias or ticketing inbox, not necessarily a platform user.
+- `email_address` (String) Destination address. **Required for `type = "email"`**, and forbidden on every other type. Any deliverable address — a team alias or ticketing inbox, not necessarily a platform user. Changing it forces a new channel, because the API can't change a channel's address in place.
 - `enabled` (Boolean) Whether the channel delivers. Setting it to `false` suspends delivery while keeping the channel and its subscriptions — the reversible alternative to destroying it. Defaults to `true`.
 - `label` (String) Human-readable name. **Required for `slack` and `teams`**, and forbidden on `email` and `webhook`. For `teams` it is the only non-secret identifier the API returns.
 - `rotate_when_changed` (Map of String) Arbitrary key/value pairs that, when changed, rotate a `webhook` channel's signing secret — enabling rotation driven by external conditions such as a rotating timestamp (see `time_rotating`).
@@ -115,7 +115,7 @@ resource "barndoor_notification_channel" "paused" {
 Unlike the equivalent argument on most providers, this rotates **in place**: the channel id, subscriptions and delivery configuration are preserved, because the API exposes a dedicated rotate endpoint rather than requiring the channel be recreated. The new secret lands in `signing_secret`.
 
 Only meaningful for `type = "webhook"`; ignored otherwise.
-- `slack_channel_id` (String) Slack channel id (not its name). **Required for `type = "slack"`**, and forbidden on every other type. The organization's Slack app must already be installed — that is an interactive consent flow and is not manageable through this API.
+- `slack_channel_id` (String) Slack channel id (not its name). **Required for `type = "slack"`**, and forbidden on every other type. The organization's Slack app must already be installed — that is an interactive consent flow and is not manageable through this API. Changing it forces a new channel, because the API can't move a channel to another Slack channel in place; `label` changes in place.
 - `subscriptions` (Set of String) Alert types delivered to this channel, e.g. `break_glass_used`. The API **replaces** rather than merges this set, so it is the complete desired state; an empty set means the channel exists but delivers nothing.
 
 Read the live vocabulary from the platform rather than hardcoding it — the set grows over time and is gated per organization, and subscribing to a type your organization is not admitted to is accepted but never delivers.
@@ -123,6 +123,8 @@ Read the live vocabulary from the platform rather than hardcoding it — the set
 
 **Write-only:** the API stores it as a secret and never returns it, so Terraform tracks the configured value and never refreshes it (out-of-band changes are not detected). Whether one is stored is observable via `has_workflow_url`.
 - `url` (String) Destination endpoint. **Required for `type = "webhook"`**, and forbidden on every other type. Must be `https` and must resolve to a public address — the platform rejects private, loopback, link-local and cloud-metadata targets.
+
+Changing it forces a new channel, because the API can't change a channel's URL in place. The new channel gets a new id and a new `signing_secret`, so anything that verifies deliveries with the old secret must be updated. Terraform deletes the old channel first by default; set `lifecycle { create_before_destroy = true }` to keep delivering if the new URL is rejected.
 
 ### Read-Only
 

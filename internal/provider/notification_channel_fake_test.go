@@ -41,6 +41,9 @@ import (
 //     a create against an existing destination returns the existing channel,
 //     with its enabled flag, label and subscriptions overwritten, and NO
 //     signing_secret;
+//   - an upsert that carries an id edits that channel, but only its enabled,
+//     label, Teams URL and subscriptions: email_address, url and
+//     slack_channel_id are ignored, so the response echoes the old value;
 //   - signing_secret is revealed exactly once, on the create that generated it
 //     and on regenerate-secret — never on a list read;
 //   - subscriptions are REPLACED, not merged;
@@ -206,7 +209,15 @@ func (f *fakeChannelServer) upsert(w http.ResponseWriter, r *http.Request) {
 		}
 		ch.Enabled = enabled
 		ch.Subscriptions = subs
-		applyDestinationFields(ch, body)
+		// Like the API, an edit by id changes only enabled, label, the Teams
+		// URL and subscriptions. email_address, url and slack_channel_id are
+		// accepted but ignored, so the response still carries the old value.
+		applyEditableFields(ch, body)
+		if raw, present := body["teams_workflow_url"]; present && ch.Type == channelTypeTeams {
+			var v string
+			_ = json.Unmarshal(raw, &v)
+			f.teamsURLs[ch.ID] = v
+		}
 		// An edit is never a reveal.
 		f.writeChannel(w, ch, nil)
 		return
@@ -277,6 +288,22 @@ func applyDestinationFields(ch *notificationChannelResponse, body map[string]jso
 	assign("url", &ch.URL)
 	assign("label", &ch.Label)
 	assign("slack_channel_id", &ch.SlackChannelID)
+}
+
+// applyEditableFields applies the fields an edit by id can change: label, and
+// a new Teams URL (stored as a secret, so only has_workflow_url shows it). The
+// API sets label from the body even when absent, which only happens for types
+// that have no label.
+func applyEditableFields(ch *notificationChannelResponse, body map[string]json.RawMessage) {
+	ch.Label = nil
+	if raw, present := body["label"]; present {
+		var v string
+		_ = json.Unmarshal(raw, &v)
+		ch.Label = &v
+	}
+	if _, present := body["teams_workflow_url"]; present && ch.Type == channelTypeTeams {
+		ch.HasWorkflowURL = true
+	}
 }
 
 func (f *fakeChannelServer) naturalIdentityOf(ch *notificationChannelResponse) string {
