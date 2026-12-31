@@ -73,8 +73,6 @@ func (f *fakeRegistryServer) setServerConnectionIdentity(t *testing.T, serverID 
 	}
 }
 
-func strPtr(s string) *string { return &s }
-
 // resolveServerRef finds a non-deleted server by id or slug. Callers hold f.mu.
 func (f *fakeRegistryServer) resolveServerRef(ref string) *fakeMcpServer {
 	if s, ok := f.servers[ref]; ok && !s.deleted {
