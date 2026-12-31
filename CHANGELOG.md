@@ -6,6 +6,10 @@ FEATURES:
 
 * **New Data Source:** `barndoor_policy_revisions` — lists the revision history of the policies that govern an MCP server (`mcp_server_id`), newest first: for each revision its id, policy, version number, when it was made (`revised_at`, RFC 3339 in UTC), who made and triggered it, its categories, one-line change summaries, and the full `changes` object as compact JSON in `changes_json`. The optional `since` (RFC 3339, inclusive) bounds a long history; the data source follows the API's cursor pagination to the end and fails rather than loop if the API repeats a cursor. Read-only, over the platform's REST API. Requires a Barndoor platform release that includes the `/api/policy/v2/policy-revisions` endpoint (bdai-platform BCP-4458 / #8152) (BCP-4516).
 
+ENHANCEMENTS:
+
+* resource/`barndoor_connection`: new read-only `connected_by_user_id` and `account_email` attributes on the tenant-wide service connection. `connected_by_user_id` is the internal Barndoor user id of whoever completed the most recent successful connect/reconnect; `account_email` is a best-effort email address of the upstream account authorized, populated only for Slack and PKCE connectors. Both are commonly null, are not pinned across refresh since either can change on an out-of-band reconnect, and read null (never an error) on a platform older than the release that added them (bdai-platform BCP-4420).
+
 BUG FIXES:
 
 * resource/`barndoor_notification_channel`: changing `email_address`, `url` or `slack_channel_id` now replaces the channel. The API can't change those on an existing channel, so the update used to fail with "Provider produced inconsistent result after apply". A replaced `webhook` channel gets a new id and a new `signing_secret`. `enabled`, `label`, `teams_workflow_url` and `subscriptions` still change in place. Terraform deletes the old channel before creating the new one unless you set `lifecycle { create_before_destroy = true }`.
