@@ -4,17 +4,20 @@ page_title: "barndoor_llm_model_mapping Resource - Barndoor"
 subcategory: ""
 description: |-
   Manages an LLM Gateway model mapping: the route from a caller-facing model_alias to an upstream_model on a provider, with its failover priority and retry policy.
-  Two shapes exist: a 1:1 enablement (model_alias == upstream_model) enables the model on the provider, and a custom alias (model_alias != upstream_model) routes an alias to it. A custom alias requires the 1:1 enablement for its (provider_id, upstream_model) pair to exist first — the API rejects orphan aliases with a 400. The create endpoint upserts 1:1 rows: creating a 1:1 mapping that already exists on the platform adopts and updates the existing row instead of failing.
+  Two shapes exist: a 1:1 enablement (model_alias == upstream_model) enables the model on the provider, and a custom alias (model_alias != upstream_model) routes an alias to it. A custom alias requires the 1:1 enablement for its (provider_id, upstream_model) pair to exist first — the API rejects orphan aliases with a 400. The create endpoint upserts enablement rows (kind = "model"): creating one that already exists on the platform adopts and updates the existing row instead of failing.
   priority orders failover between routes serving the same alias (lower wins) and is written through the per-mapping update endpoint. The platform's bulk PUT /model-mappings/reorder endpoint is a UI convenience for atomic drag-reordering and is not used by this resource — assign each mapping an explicit priority instead.
+  The cooldown_* attributes set the route's passive cooldown policy: after enough upstream failures the gateway stops sending traffic to the route for a while and fails over to the next one. Each takes the platform default when unset. The policy belongs to the route (the (provider, upstream model) pair) and is shared by every caller.
 ---
 
 # barndoor_llm_model_mapping (Resource)
 
 Manages an LLM Gateway model mapping: the route from a caller-facing `model_alias` to an `upstream_model` on a provider, with its failover priority and retry policy.
 
-Two shapes exist: a **1:1 enablement** (`model_alias == upstream_model`) enables the model on the provider, and a **custom alias** (`model_alias != upstream_model`) routes an alias to it. A custom alias requires the 1:1 enablement for its `(provider_id, upstream_model)` pair to exist first — the API rejects orphan aliases with a 400. The create endpoint **upserts** 1:1 rows: creating a 1:1 mapping that already exists on the platform adopts and updates the existing row instead of failing.
+Two shapes exist: a **1:1 enablement** (`model_alias == upstream_model`) enables the model on the provider, and a **custom alias** (`model_alias != upstream_model`) routes an alias to it. A custom alias requires the 1:1 enablement for its `(provider_id, upstream_model)` pair to exist first — the API rejects orphan aliases with a 400. The create endpoint **upserts** enablement rows (`kind = "model"`): creating one that already exists on the platform adopts and updates the existing row instead of failing.
 
 `priority` orders failover between routes serving the same alias (lower wins) and is written through the per-mapping update endpoint. The platform's bulk `PUT /model-mappings/reorder` endpoint is a UI convenience for atomic drag-reordering and is not used by this resource — assign each mapping an explicit `priority` instead.
+
+The `cooldown_*` attributes set the route's **passive cooldown** policy: after enough upstream failures the gateway stops sending traffic to the route for a while and fails over to the next one. Each takes the platform default when unset. The policy belongs to the route (the `(provider, upstream model)` pair) and is shared by every caller.
 
 ## Example Usage
 
@@ -41,6 +44,39 @@ resource "barndoor_llm_model_mapping" "fast" {
 
   depends_on = [barndoor_llm_model_mapping.gpt_4o]
 }
+
+# A self-hosted reasoning model the gateway can't recognise by name: always
+# send the client's reasoning-effort hint (Claude Code's effort level) as
+# reasoning_effort. Leave reasoning_effort_support unset to keep whatever is
+# set in the Barndoor app; "auto" returns the model to name-based detection.
+resource "barndoor_llm_model_mapping" "internal_r1" {
+  provider_id    = "22222222-2222-2222-2222-222222222222" # a custom (OpenAI-compatible) provider
+  model_alias    = "internal-r1"
+  upstream_model = "internal-r1"
+
+  reasoning_effort_support = "supported"
+}
+
+# Declare the context window of a self-hosted model that no provider catalog
+# knows. Only on the model's own mapping (kind = "model"); every route to the
+# model inherits it. Removing the attribute clears the override, so the window
+# resolves from the catalog again. Needs Barndoor platform v2.63.0 or later.
+resource "barndoor_llm_model_mapping" "internal_llm" {
+  provider_id    = "22222222-2222-2222-2222-222222222222" # a custom (OpenAI-compatible) provider
+  model_alias    = "internal-llm"
+  upstream_model = "internal-llm"
+
+  context_window_override_tokens = 131072
+}
+
+# The resolved window (read-only): the override, the provider catalog's value,
+# or the provider's public model list, with context_window_source saying which.
+output "internal_llm_context_window" {
+  value = {
+    tokens = barndoor_llm_model_mapping.internal_llm.context_window_tokens
+    source = barndoor_llm_model_mapping.internal_llm.context_window_source
+  }
+}
 ```
 
 <!-- schema generated by tfplugindocs -->
@@ -55,15 +91,27 @@ resource "barndoor_llm_model_mapping" "fast" {
 ### Optional
 
 - `bare_alias` (Boolean) Whether the row participates in bare-name resolution (a request naming the alias alone, without the `<provider>/` prefix). Inferred when unset: custom aliases default to `true`, 1:1 enablements to `false`.
+- `change_note` (String) Optional note explaining the change ("Raise cap for Q4 launch"), recorded on the model route and in the audit trail (at most 500 characters). It describes the write Terraform makes, not the model route: the platform clears the previous note on any update that does not send one, and the value is not refreshed from the platform. Changing only the note makes an in-place update that records it.
+- `context_window_override_tokens` (Number) The model's context window in tokens, declared by an admin (1–10,000,000). It wins over the provider catalog, so it is how a custom model (a self-hosted or customer-named deployment) gets a window. Only for `kind = "model"`: every route to the model inherits it. Removing the attribute clears the override, so the window resolves from the catalog again; a value set in the Barndoor app is reverted on the next apply unless it is in the configuration. Requires Barndoor platform v2.63.0 or later.
+- `cooldown_429_default_secs` (Number) Cooldown after an upstream 429 that carries no usable `Retry-After` header, in seconds (1–3600, and at most `cooldown_max_secs`). Defaults to `30`.
+- `cooldown_base_secs` (Number) First cooldown once the threshold trips, in seconds (1–3600, and at most `cooldown_max_secs`). Doubled on each failed recovery probe, up to `cooldown_max_secs`. Defaults to `30`.
+- `cooldown_failure_threshold` (Number) Upstream failures within `cooldown_window_secs` that cool the route (0–100). Defaults to `10`. `0` disables every cooldown of the shared route (rolling failures, 429 and 529); per-user credential cooldowns on passthrough routes still apply.
+- `cooldown_max_secs` (Number) Cap on every cooldown, in seconds: the doubling, 429 and 529 cooldowns alike (1–86400). Defaults to `300`.
+- `cooldown_overloaded_secs` (Number) Flat cooldown after an upstream 529 ("overloaded") with no usable `Retry-After`, in seconds (0–3600, and at most `cooldown_max_secs` unless `0`). Defaults to `10`. `0` counts a 529 as an ordinary failure instead.
+- `cooldown_window_secs` (Number) Rolling window, in seconds, over which failures are counted toward `cooldown_failure_threshold` (1–3600). Defaults to `60`.
 - `enabled` (Boolean) Whether the route serves traffic. Defaults to `true`. Disabling a 1:1 enablement row also darkens every custom alias of its upstream model.
+- `kind` (String) Row kind: `model` is a 1:1 enablement, named after its model and never bare-callable; `route` is a route target, which may also carry the model's own name. Inferred when unset, as the platform infers it: a `model_alias` equal to `upstream_model` without `bare_alias = true` is a `model`, anything else a `route`. Set at create; changing it forces a new mapping.
 - `priority` (Number) Failover order among routes serving the same alias — lower wins. Defaults to `0`.
+- `reasoning_effort_support` (String) Whether the gateway sends a client's reasoning-effort hint to this model as `reasoning_effort`, on OpenAI-compatible providers. `auto` uses what the gateway detects from the model name; `supported` always sends it (for a model the gateway does not recognise, such as a self-hosted one); `unsupported` never sends it, removing a value the client sent too (for a model that rejects the parameter). Only for `kind = "model"`: every route to the model inherits it. Leave unset to not manage it, so a value set in the Barndoor app is kept; set `auto` to return the model to detection.
 - `request_timeout_secs` (Number) Total-request timeout for non-streaming requests, in seconds (1–600). The platform default is written when unset. On a 1:1 enablement row this sets the model tier consulted by every alias of the model.
 - `retry_on_429_count` (Number) Same-route retries on an upstream 429 before failing over to the next route (0–10). `0` (the default) fails over immediately.
 - `retry_on_429_max_wait_secs` (Number) Cap on honoring the upstream `Retry-After` header, in seconds (0–180). `0` (the default) uses a small built-in default and ignores the header.
-- `stream_idle_timeout_secs` (Number) Per-chunk idle timeout for streaming responses, in seconds (1–120). The platform default is written when unset.
+- `stream_idle_timeout_secs` (Number) Per-chunk idle timeout for streaming responses, in seconds (1–300). The platform default is written when unset.
 
 ### Read-Only
 
+- `context_window_source` (String) Where `context_window_tokens` came from, in precedence order: `override` (`context_window_override_tokens` on the model's enablement), `catalog` (the provider catalog), or `provider_list` (the provider's public model list). Null exactly when `context_window_tokens` is null. More sources may be added. Requires Barndoor platform v2.63.0 or later.
+- `context_window_tokens` (Number) The model's resolved context window in tokens, from `context_window_source`. A route reports its model's window. Null when the window is unknown (a custom model with no override, or a model no source knows). Requires Barndoor platform v2.63.0 or later; null on an older platform.
 - `id` (String) Model mapping UUID assigned by the API; also the `terraform import` key.
 
 ## Import

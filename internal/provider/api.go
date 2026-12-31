@@ -30,18 +30,25 @@ const smsAPIPrefix = "api/system-management/public/v1"
 // returned as an *apiError carrying up to 1MiB of the response body. It is the
 // single HTTP entry point shared by the resource and data source.
 func doJSON(ctx context.Context, c *client.Client, method, path string, body, out any) error {
+	_, err := doJSONWithHeaders(ctx, c, method, path, body, out)
+	return err
+}
+
+// doJSONWithHeaders is doJSON that also returns the response headers of a 2xx
+// response.
+func doJSONWithHeaders(ctx context.Context, c *client.Client, method, path string, body, out any) (http.Header, error) {
 	var rdr io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return fmt.Errorf("encode request body: %w", err)
+			return nil, fmt.Errorf("encode request body: %w", err)
 		}
 		rdr = bytes.NewReader(b)
 	}
 
 	resp, err := c.Do(ctx, method, path, rdr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -56,14 +63,14 @@ func doJSON(ctx context.Context, c *client.Client, method, path string, body, ou
 			"status":        resp.StatusCode,
 			"response_body": errBody,
 		})
-		return &apiError{method: method, path: path, status: resp.StatusCode, body: errBody}
+		return nil, &apiError{method: method, path: path, status: resp.StatusCode, body: errBody}
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
-			return fmt.Errorf("decode %s %s response: %w", method, path, err)
+			return nil, fmt.Errorf("decode %s %s response: %w", method, path, err)
 		}
 	}
-	return nil
+	return resp.Header, nil
 }
 
 // isNotFound reports whether err is an *apiError with a 404 status.

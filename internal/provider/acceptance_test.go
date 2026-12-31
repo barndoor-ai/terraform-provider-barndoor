@@ -717,10 +717,13 @@ resource "barndoor_policy" "test" {
   status        = "ACTIVE"
   tags          = ["tf-acc"]
 
+  # The platform rejects wildcard actions on a rule without a condition
+  # (BCP-3369). The publish gate needs only an ACTIVE policy, not a grant on
+  # any particular tool, so one enumerated tool name is enough.
   rules = [{
-    name    = "allow all"
+    name    = "allow one tool"
     effect  = "ALLOW"
-    actions = ["*"]
+    actions = ["tools/call:tf_acc_placeholder"]
     roles   = ["*"]
   }]
 }
@@ -765,6 +768,9 @@ resource "barndoor_mcp_server_publication" "test" {
 				ImportStateIdFunc:                    accServerIDFromState(serverName),
 				ImportStateVerify:                    true,
 				ImportStateVerifyIdentifierAttribute: "mcp_server_id",
+				// policy_ids is ordering-only config with no API counterpart,
+				// so it reads back null after import by design.
+				ImportStateVerifyIgnore: []string{"policy_ids"},
 			},
 			{
 				// Removing the publication must not unpublish and must not

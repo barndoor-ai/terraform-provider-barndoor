@@ -6,6 +6,7 @@ package provider
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -23,17 +24,20 @@ import (
 // --- in-process fake llm-gateway-service --------------------------------------
 //
 // fakeLlmGatewayServer emulates the llm-gateway admin REST surface the
-// provider binds (`/api/llm-gateway/admin/providers|model-mappings|
-// model-access|rate-limits|budgets|model-pricing|governance-config`)
-// faithfully enough to drive real plan/apply cycles: write-only provider
-// credentials (stored, never echoed), per-model-provider auth_type
+// provider binds (`/api/llm-gateway/admin/connections|providers|model-mappings|
+// model-access|model-route-groups|rate-limits|budgets|model-pricing|
+// governance-config|routing-policies|routing-rules|api-keys|api-key-lifetime-policies`)
+// faithfully enough to drive real plan/apply cycles: write-only connection
+// secrets (stored, never echoed), providers bound to connections with inline
+// keys rejected (BCP-3647), per-model-provider auth_type
 // defaulting, settings-must-be-object validation, the model-mapping
 // orphan-alias guard and 1:1 PATCH-or-create upsert with timeout
 // materialization, listing-only reads (no get-by-id) for mappings/policies/
 // budgets, the rate-limit tri-state metric PATCH, the scope-uniqueness 409s
 // of rate limits and budgets, the append-only versioned pricing store
 // (scheduled changes, skip-on-no-op, archive tombstones, per-instant
-// uniqueness), and the governance-config singleton upsert. Errors use the
+// uniqueness), route groups with the membership sweeps that mapping renames
+// and deletes trigger, and the governance-config singleton upsert. Errors use the
 // service's OpenAI envelope (`{"error": {"message": ...}}`).
 
 // fakeLlmOrgID matches the BARNDOOR_ORGANIZATION_ID set by setupLlmGatewayTest.
@@ -44,7 +48,7 @@ const fakeLlmTime = "2026-07-02T00:00:00Z"
 // Platform timeout defaults materialized at mapping insert
 // (`STREAM_IDLE_TIMEOUT_DEFAULT_SECS` / `TOTAL_REQUEST_TIMEOUT_DEFAULT_SECS`).
 const (
-	fakeLlmStreamIdleDefault = 30
+	fakeLlmStreamIdleDefault = 180
 	fakeLlmRequestDefault    = 120
 )
 
@@ -57,12 +61,45 @@ type fakeLlmProvider struct {
 	Settings           json.RawMessage
 	Enabled            bool
 	EnforceHealthCheck bool
-	// Credential is the last api_key written. Stored to let tests assert the
-	// write-only round trip; never rendered into a response.
-	Credential string
+	BillingMode        string
+	BillingReason      *string
+	BillingNote        *string
+	ConnectionID       *string
+	CatalogID          *string
+	ModelSyncMode      string
+	RequestTimeout     *int64
+	StreamIdleTimeout  *int64
+	LastChangeNote     *string
+}
+
+// fakeLlmCatalogID is the one provider_catalog entry the fake knows, and
+// fakeLlmCatalogBaseURL its default endpoint.
+const (
+	fakeLlmCatalogID      = "c0c0c0c0-0000-0000-0000-000000000001"
+	fakeLlmCatalogBaseURL = "https://catalog-default.example.com"
+)
+
+// validLlmProviderSync mirrors the handler's catalog-sync and
+// validate_provider_timeouts checks.
+func validLlmProviderSync(w http.ResponseWriter, p *fakeLlmProvider) bool {
+	if p.ModelSyncMode != "off" && p.CatalogID == nil {
+		writeLlmError(w, http.StatusBadRequest,
+			"catalog model sync requires a provider created from the catalog (catalog_id)")
+		return false
+	}
+	if p.RequestTimeout != nil && (*p.RequestTimeout < 1 || *p.RequestTimeout > 600) {
+		writeLlmError(w, http.StatusBadRequest, "request_timeout_secs must be between 1 and 600")
+		return false
+	}
+	if p.StreamIdleTimeout != nil && (*p.StreamIdleTimeout < 1 || *p.StreamIdleTimeout > 300) {
+		writeLlmError(w, http.StatusBadRequest, "stream_idle_timeout_secs must be between 1 and 300")
+		return false
+	}
+	return true
 }
 
 type fakeLlmModelMapping struct {
+	Kind                  string
 	ID                    string
 	ProviderID            string
 	ModelAlias            string
@@ -74,18 +111,96 @@ type fakeLlmModelMapping struct {
 	BareAlias             bool
 	StreamIdleTimeoutSecs int64
 	RequestTimeoutSecs    int64
+	// ReasoningEffortSupport: nil is "auto" (the gateway's detection). Only
+	// a kind = "model" row may carry a value (the platform's V94 CHECK).
+	ReasoningEffortSupport *bool
+	// ContextWindowOverrideTokens: an admin-declared window. Only a
+	// kind = "model" row may carry one, in 1..10,000,000.
+	ContextWindowOverrideTokens *int64
+	Cooldown                    fakeLlmCooldown
+	LastChangeNote              *string
+}
+
+// fakeLlmCooldown is a route's passive cooldown policy (BCP-2671 H5): six NOT
+// NULL columns with defaults, rendered flat on the mapping.
+type fakeLlmCooldown struct {
+	FailureThreshold int64 `json:"cooldown_failure_threshold"`
+	WindowSecs       int64 `json:"cooldown_window_secs"`
+	BaseSecs         int64 `json:"cooldown_base_secs"`
+	MaxSecs          int64 `json:"cooldown_max_secs"`
+	Default429Secs   int64 `json:"cooldown_429_default_secs"`
+	OverloadedSecs   int64 `json:"cooldown_overloaded_secs"`
+}
+
+// fakeLlmCooldownDefaults are the V-migration column defaults.
+var fakeLlmCooldownDefaults = fakeLlmCooldown{
+	FailureThreshold: 10, WindowSecs: 60, BaseSecs: 30, MaxSecs: 300, Default429Secs: 30, OverloadedSecs: 10,
+}
+
+// fakeLlmCooldownPatch carries the request's cooldown keys; nil keeps.
+type fakeLlmCooldownPatch struct {
+	FailureThreshold *int64 `json:"cooldown_failure_threshold"`
+	WindowSecs       *int64 `json:"cooldown_window_secs"`
+	BaseSecs         *int64 `json:"cooldown_base_secs"`
+	MaxSecs          *int64 `json:"cooldown_max_secs"`
+	Default429Secs   *int64 `json:"cooldown_429_default_secs"`
+	OverloadedSecs   *int64 `json:"cooldown_overloaded_secs"`
+}
+
+func (c fakeLlmCooldown) apply(p fakeLlmCooldownPatch) fakeLlmCooldown {
+	for _, f := range []struct {
+		dst *int64
+		src *int64
+	}{
+		{&c.FailureThreshold, p.FailureThreshold}, {&c.WindowSecs, p.WindowSecs},
+		{&c.BaseSecs, p.BaseSecs}, {&c.MaxSecs, p.MaxSecs},
+		{&c.Default429Secs, p.Default429Secs}, {&c.OverloadedSecs, p.OverloadedSecs},
+	} {
+		if f.src != nil {
+			*f.dst = *f.src
+		}
+	}
+	return c
+}
+
+// validLlmCooldown mirrors CooldownPolicy::validate: per-field ranges, then
+// every window capped by cooldown_max_secs (0 exempts the 529 cooldown).
+func validLlmCooldown(w http.ResponseWriter, c fakeLlmCooldown) bool {
+	for _, r := range []struct {
+		name      string
+		v, lo, hi int64
+	}{
+		{"cooldown_failure_threshold", c.FailureThreshold, 0, 100},
+		{"cooldown_window_secs", c.WindowSecs, 1, 3600},
+		{"cooldown_base_secs", c.BaseSecs, 1, 3600},
+		{"cooldown_max_secs", c.MaxSecs, 1, 86400},
+		{"cooldown_429_default_secs", c.Default429Secs, 1, 3600},
+		{"cooldown_overloaded_secs", c.OverloadedSecs, 0, 3600},
+	} {
+		if r.v < r.lo || r.v > r.hi {
+			writeLlmError(w, http.StatusBadRequest, fmt.Sprintf("%s must be between %d and %d", r.name, r.lo, r.hi))
+			return false
+		}
+	}
+	if c.BaseSecs > c.MaxSecs || c.Default429Secs > c.MaxSecs || (c.OverloadedSecs != 0 && c.OverloadedSecs > c.MaxSecs) {
+		writeLlmError(w, http.StatusBadRequest,
+			"cooldown_base_secs, cooldown_429_default_secs and cooldown_overloaded_secs must be at most cooldown_max_secs")
+		return false
+	}
+	return true
 }
 
 type fakeLlmModelAccessPolicy struct {
-	ID          string
-	Name        string
-	ScopeType   string
-	ScopeID     *string
-	ScopeValue  *string
-	PolicyType  string
-	Targets     []json.RawMessage
-	TrafficType string
-	Enabled     bool
+	ID             string
+	Name           string
+	ScopeType      string
+	ScopeIDs       []string
+	ScopeValues    []string
+	PolicyType     string
+	Targets        []json.RawMessage
+	TrafficType    string
+	Enabled        bool
+	LastChangeNote *string
 }
 
 type fakeLlmRateLimit struct {
@@ -96,8 +211,62 @@ type fakeLlmRateLimit struct {
 	ScopeValue        *string
 	RequestsPerMinute *int64
 	TokensPerMinute   *int64
+	MemberOfGroup     *string
 	TrafficType       string
 	Enabled           bool
+	Targets           fakeLlmTargets
+	LastChangeNote    *string
+}
+
+// fakeLlmTargets are the governance target columns (BCP-2813, BCP-4053),
+// shared by budgets and rate limits.
+type fakeLlmTargets struct {
+	ProviderID    *string `json:"target_provider_id"`
+	UpstreamModel *string `json:"target_upstream_model"`
+	ModelAlias    *string `json:"target_model_alias"`
+	McpServerID   *string `json:"target_mcp_server_id"`
+}
+
+func (t fakeLlmTargets) eq(o fakeLlmTargets) bool {
+	return strPtrEq(t.ProviderID, o.ProviderID) && strPtrEq(t.UpstreamModel, o.UpstreamModel) &&
+		strPtrEq(t.ModelAlias, o.ModelAlias) && strPtrEq(t.McpServerID, o.McpServerID)
+}
+
+// validLlmTargetShape mirrors governance_shape::validate_target_shape, in
+// production's order.
+func validLlmTargetShape(w http.ResponseWriter, t fakeLlmTargets, trafficType string) bool {
+	llm := t.ProviderID != nil || t.UpstreamModel != nil || t.ModelAlias != nil
+	var msg string
+	switch {
+	case t.ModelAlias != nil && (t.ProviderID != nil || t.UpstreamModel != nil):
+		msg = "target_model_alias cannot be combined with target_provider_id or target_upstream_model"
+	case t.UpstreamModel != nil && t.ProviderID == nil:
+		msg = "target_upstream_model requires target_provider_id"
+	case llm && trafficType == "mcp":
+		msg = "an LLM target cannot be combined with traffic_type mcp"
+	case t.McpServerID != nil && llm:
+		msg = "target_mcp_server_id cannot be combined with an LLM target"
+	case t.McpServerID != nil && trafficType == "llm":
+		msg = "target_mcp_server_id requires traffic_type mcp or all"
+	default:
+		return true
+	}
+	writeLlmError(w, http.StatusBadRequest, msg)
+	return false
+}
+
+// fakeLlmChangeNote mirrors normalize_change_note: trim, blank means none,
+// at most 500 characters. It writes the 400 and returns false when too long.
+func fakeLlmChangeNote(w http.ResponseWriter, raw *string) (*string, bool) {
+	if raw == nil || strings.TrimSpace(*raw) == "" {
+		return nil, true
+	}
+	note := strings.TrimSpace(*raw)
+	if len([]rune(note)) > 500 {
+		writeLlmError(w, http.StatusBadRequest, "change_note must be at most 500 characters")
+		return nil, false
+	}
+	return &note, true
 }
 
 type fakeLlmTokenBudget struct {
@@ -106,12 +275,22 @@ type fakeLlmTokenBudget struct {
 	ScopeType       string
 	ScopeID         *string
 	ScopeValue      *string
+	MemberOfGroup   *string
 	Period          string
 	TokenLimit      int64
+	CostLimit       *float64
+	Currency        string
 	AlertThresholds []int64
 	ActionOnExhaust string
 	TrafficType     string
 	Enabled         bool
+	Targets         fakeLlmTargets
+	LastChangeNote  *string
+}
+
+// fakeLlmDecimal4 rounds like the DECIMAL(12, 4) cost_limit column.
+func fakeLlmDecimal4(v float64) float64 {
+	return math.Round(v*10000) / 10000
 }
 
 // fakeLlmPricingVersion is one row of the append-only, versioned
@@ -127,6 +306,7 @@ type fakeLlmPricingVersion struct {
 	OutputCost       float64
 	CacheRead        *float64
 	CacheWrite       *float64
+	LongContext      *fakeLlmLongContext
 	EffectiveFrom    time.Time
 	EffectiveFromRaw string // exact wire echo, like chrono round-tripping the input
 	ProviderID       *string
@@ -143,16 +323,54 @@ type fakeLlmGatewayServer struct {
 	nextID int
 
 	// providers etc. keep insertion order for stable listings.
-	providers  []*fakeLlmProvider
-	mappings   []*fakeLlmModelMapping
-	policies   []*fakeLlmModelAccessPolicy
-	rateLimits []*fakeLlmRateLimit
-	budgets    []*fakeLlmTokenBudget
-	pricing    []*fakeLlmPricingVersion
+	providers   []*fakeLlmProvider
+	connections map[string]*fakeLlmConnection
+	mappings    []*fakeLlmModelMapping
+	policies    []*fakeLlmModelAccessPolicy
+	rateLimits  []*fakeLlmRateLimit
+	budgets     []*fakeLlmTokenBudget
+	pricing     []*fakeLlmPricingVersion
+	routeGroups []*fakeLlmRouteGroup
+
+	// routingPolicies and routingRules back the routing surface; see
+	// llm_gateway_fake_routing_test.go.
+	routingPolicies []*fakeLlmRoutingPolicy
+	routingRules    []*fakeLlmRoutingRule
 
 	// governance is the org's singleton governance_config row; nil means no
 	// row yet (the API then reports the column defaults).
 	governance *bool
+	// predatesReasoningEffort makes the fake behave like a platform release
+	// without model_mappings.reasoning_effort_support: the field is ignored
+	// on writes and absent from responses.
+	predatesReasoningEffort bool
+	// predatesContextWindow makes the fake behave like a platform release
+	// before v2.63.0: context_window_override_tokens is ignored on writes, and
+	// none of the context-window fields appear in responses.
+	predatesContextWindow bool
+	// catalogContextWindows and providerListContextWindows are the windows
+	// the provider catalog and the provider's public model list publish,
+	// keyed by fakeContextWindowKey(provider id, upstream model).
+	catalogContextWindows      map[string]int64
+	providerListContextWindows map[string]int64
+	// defaultModelAccess ("" = the platform default) and requireRoutingPolicy
+	// are the later governance_config columns.
+	defaultModelAccess   string
+	requireRoutingPolicy bool
+	// predatesAlwaysDeny makes the fake behave like a platform release before
+	// v2.67.0, where default_model_access was an org choice defaulting to
+	// allow. From v2.67.0 it is always deny: an omitted value reads as deny
+	// and allow is refused with a 400.
+	predatesAlwaysDeny bool
+
+	// lifetimeDefault, lifetimeGroups, lifetimeRoles and lifetimeUsers back the API key
+	// lifetime policy family; see llm_gateway_fake_lifetime_test.go.
+	lifetimeDefault *fakeLlmLifetimeRow
+	lifetimeGroups  []*fakeLlmLifetimeRow
+	lifetimeRoles   []*fakeLlmLifetimeRow
+	lifetimeUsers   []*fakeLlmLifetimeRow
+	// apiKeys backs the API key family; see llm_gateway_fake_api_keys_test.go.
+	apiKeys []*fakeLlmAPIKey
 
 	// forbidden simulates a credential that fails the Cerbos authorize()
 	// check every admin handler runs; when set, the governance-config and
@@ -161,7 +379,7 @@ type fakeLlmGatewayServer struct {
 }
 
 func newFakeLlmGatewayServer() *fakeLlmGatewayServer {
-	return &fakeLlmGatewayServer{}
+	return &fakeLlmGatewayServer{connections: map[string]*fakeLlmConnection{}}
 }
 
 // newID mints a deterministic UUID-shaped id. Callers hold f.mu.
@@ -177,8 +395,12 @@ func (f *fakeLlmGatewayServer) handler() http.HandlerFunc {
 			writeToken(w)
 		case strings.HasPrefix(r.URL.Path, "/api/llm-gateway/admin/providers"):
 			f.handleProviders(w, r)
+		case strings.HasPrefix(r.URL.Path, "/api/llm-gateway/admin/connections"):
+			f.handleConnections(w, r)
 		case strings.HasPrefix(r.URL.Path, "/api/llm-gateway/admin/model-mappings"):
 			f.handleModelMappings(w, r)
+		case strings.HasPrefix(r.URL.Path, "/api/llm-gateway/admin/model-route-groups"):
+			f.handleRouteGroups(w, r)
 		case strings.HasPrefix(r.URL.Path, "/api/llm-gateway/admin/model-access"):
 			f.handleModelAccess(w, r)
 		case strings.HasPrefix(r.URL.Path, "/api/llm-gateway/admin/rate-limits"):
@@ -187,8 +409,16 @@ func (f *fakeLlmGatewayServer) handler() http.HandlerFunc {
 			f.handleBudgets(w, r)
 		case strings.HasPrefix(r.URL.Path, "/api/llm-gateway/admin/model-pricing"):
 			f.handleModelPricing(w, r)
+		case strings.HasPrefix(r.URL.Path, "/api/llm-gateway/admin/routing-policies"):
+			f.handleRoutingPolicies(w, r)
+		case strings.HasPrefix(r.URL.Path, "/api/llm-gateway/admin/routing-rules"):
+			f.handleRoutingRules(w, r)
 		case r.URL.Path == "/api/llm-gateway/admin/governance-config":
 			f.handleGovernanceConfig(w, r)
+		case strings.HasPrefix(r.URL.Path, "/api/llm-gateway/admin/api-key-lifetime-policies"):
+			f.handleAPIKeyLifetimePolicies(w, r)
+		case strings.HasPrefix(r.URL.Path, "/api/llm-gateway/admin/api-keys"):
+			f.handleAPIKeys(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -238,9 +468,9 @@ func writeLlmError(w http.ResponseWriter, status int, message string) {
 // --- providers -----------------------------------------------------------------
 
 var fakeLlmModelProviders = []string{
-	"openai", "anthropic", "azure_openai", "google_ai", "bedrock", "vertex",
-	"groq", "together", "mistral", "cohere", "xai", "fireworks", "perplexity",
-	"openrouter", "deepseek", "custom",
+	"openai", "anthropic", "azure_openai", "azure_foundry", "google_ai", "bedrock",
+	"vertex", "groq", "together", "mistral", "cohere", "xai", "fireworks",
+	"perplexity", "openrouter", "deepseek", "typesafe", "custom",
 }
 
 // fakeLlmDefaultAuthType mirrors production's default_auth_type.
@@ -255,6 +485,8 @@ func fakeLlmDefaultAuthType(modelProvider string, requested *string) string {
 		return "google_adc"
 	case "azure_openai":
 		return "azure_api_key"
+	case "azure_foundry":
+		return "azure_foundry_api_key"
 	case "anthropic":
 		return "x_api_key"
 	default:
@@ -286,25 +518,71 @@ func (f *fakeLlmGatewayServer) findProvider(id string) *fakeLlmProvider {
 }
 
 func providerJSON(p *fakeLlmProvider) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"id":             p.ID,
 		"org_id":         fakeLlmOrgID,
-		"catalog_id":     nil,
-		"connection_id":  nil,
+		"catalog_id":     p.CatalogID,
+		"connection_id":  p.ConnectionID,
 		"name":           p.Name,
 		"model_provider": p.ModelProvider,
 		"auth_type":      p.AuthType,
 		"base_url":       p.BaseURL,
-		// The stored credential is never part of the response — only the
-		// opaque secret-store path it was written to.
-		"secret_path":          fmt.Sprintf("orgs/%s/providers/%s", fakeLlmOrgID, p.ID),
-		"enabled":              p.Enabled,
-		"settings":             p.Settings,
-		"created_at":           fakeLlmTime,
-		"updated_at":           fakeLlmTime,
-		"health_status":        "unverified",
-		"enforce_health_check": p.EnforceHealthCheck,
+		// The secret lives on the connection; only its path is echoed.
+		"secret_path":              "pending",
+		"enabled":                  p.Enabled,
+		"settings":                 p.Settings,
+		"created_at":               fakeLlmTime,
+		"updated_at":               fakeLlmTime,
+		"health_status":            "unverified",
+		"enforce_health_check":     p.EnforceHealthCheck,
+		"billing_mode":             p.BillingMode,
+		"model_sync_mode":          p.ModelSyncMode,
+		"request_timeout_secs":     p.RequestTimeout,
+		"stream_idle_timeout_secs": p.StreamIdleTimeout,
+		"last_change_note":         p.LastChangeNote,
 	}
+	// Omitted when null, like production's skip_serializing_if.
+	if p.BillingReason != nil {
+		out["billing_reason"] = *p.BillingReason
+	}
+	if p.BillingNote != nil {
+		out["billing_note"] = *p.BillingNote
+	}
+	return out
+}
+
+// fakeLlmBillingNote mirrors normalize_billing_note: trimmed, blank is absent.
+func fakeLlmBillingNote(note *string) *string {
+	if note == nil || strings.TrimSpace(*note) == "" {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*note)
+	return &trimmed
+}
+
+// validLlmBilling mirrors validate_billing_fields on the resulting row, plus
+// the enum checks serde performs on the way in.
+func validLlmBilling(w http.ResponseWriter, p *fakeLlmProvider) bool {
+	if !slices.Contains([]string{"per_token", "not_metered"}, p.BillingMode) {
+		writeLlmError(w, http.StatusBadRequest, "unknown billing_mode: "+p.BillingMode)
+		return false
+	}
+	if p.BillingReason != nil &&
+		!slices.Contains([]string{"subscription", "local", "external", "other"}, *p.BillingReason) {
+		writeLlmError(w, http.StatusBadRequest, "unknown billing_reason: "+*p.BillingReason)
+		return false
+	}
+	if p.BillingMode == "not_metered" && p.BillingReason == nil {
+		writeLlmError(w, http.StatusBadRequest,
+			"billing_reason is required when billing_mode is 'not_metered'; one of "+
+				"'subscription', 'local', 'external', 'other'.")
+		return false
+	}
+	if p.BillingNote != nil && len([]rune(*p.BillingNote)) > 200 {
+		writeLlmError(w, http.StatusBadRequest, "billing_note must be at most 200 characters")
+		return false
+	}
+	return true
 }
 
 func (f *fakeLlmGatewayServer) handleProviders(w http.ResponseWriter, r *http.Request) {
@@ -345,18 +623,80 @@ func (f *fakeLlmGatewayServer) handleProviders(w http.ResponseWriter, r *http.Re
 	}
 }
 
+// fakeLlmRequestScopedAuth are the auth types that store no upstream secret
+// (production's REQUEST_SCOPED_AUTH_TYPES): the only ones a provider may use
+// without a connection.
+var fakeLlmRequestScopedAuth = []string{"claude_oauth", "codex_oauth"}
+
+// fakeLlmVersionedBaseFamilies mirrors forwards_gateway_version_prefix.
+var fakeLlmVersionedBaseFamilies = []string{
+	"openai", "anthropic", "groq", "together", "mistral", "cohere", "xai",
+	"fireworks", "perplexity", "openrouter", "deepseek", "typesafe", "custom",
+}
+
+// validLlmBaseURL mirrors validate_base_url's /v1 rule, applied only to a
+// base_url the request supplied.
+func validLlmBaseURL(w http.ResponseWriter, baseURL, modelProvider, authType string) bool {
+	if !slices.Contains(fakeLlmVersionedBaseFamilies, modelProvider) ||
+		(modelProvider == "openai" && authType == "codex_oauth") {
+		return true
+	}
+	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if corrected, found := strings.CutSuffix(trimmed, "/v1"); found && corrected != "" {
+		writeLlmError(w, http.StatusBadRequest, fmt.Sprintf(
+			"base_url must not end in '/v1': the gateway appends the API version itself. Use '%s' instead", corrected))
+		return false
+	}
+	return true
+}
+
+// fakeLlmMergeSettings mirrors merge_connection_settings: the connection's
+// settings are the base, the provider's overlay them.
+func fakeLlmMergeSettings(connection, provider json.RawMessage) json.RawMessage {
+	merged := map[string]json.RawMessage{}
+	_ = json.Unmarshal(connection, &merged)
+	overlay := map[string]json.RawMessage{}
+	_ = json.Unmarshal(provider, &overlay)
+	for k, v := range overlay {
+		merged[k] = v
+	}
+	out, _ := json.Marshal(merged)
+	return out
+}
+
 func (f *fakeLlmGatewayServer) createProvider(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Name               string          `json:"name"`
 		ModelProvider      string          `json:"model_provider"`
 		AuthType           *string         `json:"auth_type"`
 		BaseURL            string          `json:"base_url"`
+		ConnectionID       *string         `json:"connection_id"`
 		APIKey             *string         `json:"api_key"`
+		Credentials        json.RawMessage `json:"credentials"`
 		Settings           json.RawMessage `json:"settings"`
 		EnforceHealthCheck *bool           `json:"enforce_health_check"`
+		BillingMode        *string         `json:"billing_mode"`
+		BillingReason      *string         `json:"billing_reason"`
+		BillingNote        *string         `json:"billing_note"`
+		CatalogID          *string         `json:"catalog_id"`
+		ModelSyncMode      *string         `json:"model_sync_mode"`
+		RequestTimeout     *int64          `json:"request_timeout_secs"`
+		StreamIdleTimeout  *int64          `json:"stream_idle_timeout_secs"`
+		ChangeNote         *string         `json:"change_note"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeLlmError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
+	if !ok {
+		return
+	}
+	// catalog_id has an FK to provider_catalog and no handler check, so an
+	// unknown id fails the insert as a 500.
+	if body.CatalogID != nil && *body.CatalogID != fakeLlmCatalogID {
+		writeLlmError(w, http.StatusInternalServerError, `insert or update on table "providers" violates `+
+			`foreign key constraint "providers_catalog_id_fkey"`)
 		return
 	}
 	if !slices.Contains(fakeLlmModelProviders, body.ModelProvider) {
@@ -367,15 +707,40 @@ func (f *fakeLlmGatewayServer) createProvider(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	// Production requires a credential for the direct (no-connection) flow of
-	// the API-key auth families.
+
+	// BCP-3647: a provider's secret lives on a connection; only the
+	// request-scoped OAuth passthroughs may arrive without one.
 	authType := fakeLlmDefaultAuthType(body.ModelProvider, body.AuthType)
-	credential := ""
-	if body.APIKey != nil {
-		credential = *body.APIKey
+	storesSecret := !slices.Contains(fakeLlmRequestScopedAuth, authType)
+	if storesSecret && (body.APIKey != nil || len(body.Credentials) > 0) {
+		writeLlmError(w, http.StatusBadRequest, "a provider cannot store its own key: create a credential "+
+			"(POST /admin/connections) and reference it with connection_id")
+		return
 	}
-	if credential == "" && (authType == "bearer_api_key" || authType == "x_api_key" || authType == "azure_api_key") {
-		writeLlmError(w, http.StatusBadRequest, "api_key is required for API-key auth providers")
+	if body.ConnectionID == nil && storesSecret {
+		writeLlmError(w, http.StatusBadRequest,
+			"connection_id is required: create a credential first, then reference it")
+		return
+	}
+	baseURL := body.BaseURL
+	if body.ConnectionID != nil {
+		conn := f.connections[*body.ConnectionID]
+		if conn == nil {
+			writeLlmError(w, http.StatusNotFound, fmt.Sprintf("connection {id: %s} not found", *body.ConnectionID))
+			return
+		}
+		// The connection is the source of truth for auth_type and the
+		// resource settings once bound.
+		authType = conn.AuthType
+		settings = fakeLlmMergeSettings(conn.Settings, settings)
+		if strings.TrimSpace(baseURL) == "" {
+			baseURL = conn.BaseURL
+		}
+	}
+	if strings.TrimSpace(baseURL) == "" && body.CatalogID != nil {
+		baseURL = fakeLlmCatalogBaseURL
+	}
+	if body.BaseURL != "" && !validLlmBaseURL(w, body.BaseURL, body.ModelProvider, authType) {
 		return
 	}
 
@@ -384,16 +749,36 @@ func (f *fakeLlmGatewayServer) createProvider(w http.ResponseWriter, r *http.Req
 		enforce = *body.EnforceHealthCheck
 	}
 
+	billingMode := "per_token" // never inferred server-side
+	if body.BillingMode != nil {
+		billingMode = *body.BillingMode
+	}
+	syncMode := "off"
+	if body.ModelSyncMode != nil {
+		syncMode = *body.ModelSyncMode
+	}
+
 	p := &fakeLlmProvider{
 		ID:                 f.newID("aaaa"),
 		Name:               body.Name,
 		ModelProvider:      body.ModelProvider,
 		AuthType:           authType,
-		BaseURL:            body.BaseURL,
+		BaseURL:            baseURL,
+		ConnectionID:       body.ConnectionID,
 		Settings:           settings,
 		Enabled:            true, // create has no enabled field
 		EnforceHealthCheck: enforce,
-		Credential:         credential,
+		BillingMode:        billingMode,
+		BillingReason:      body.BillingReason,
+		BillingNote:        fakeLlmBillingNote(body.BillingNote),
+		CatalogID:          body.CatalogID,
+		ModelSyncMode:      syncMode,
+		RequestTimeout:     body.RequestTimeout,
+		StreamIdleTimeout:  body.StreamIdleTimeout,
+		LastChangeNote:     note,
+	}
+	if !validLlmBilling(w, p) || !validLlmProviderSync(w, p) {
+		return
 	}
 	f.providers = append(f.providers, p)
 	_ = json.NewEncoder(w).Encode(providerJSON(p))
@@ -411,27 +796,87 @@ func (f *fakeLlmGatewayServer) updateProvider(w http.ResponseWriter, r *http.Req
 		BaseURL            *string         `json:"base_url"`
 		AuthType           *string         `json:"auth_type"`
 		APIKey             *string         `json:"api_key"`
+		Credentials        json.RawMessage `json:"credentials"`
 		Enabled            *bool           `json:"enabled"`
 		Settings           json.RawMessage `json:"settings"`
 		EnforceHealthCheck *bool           `json:"enforce_health_check"`
+		BillingMode        *string         `json:"billing_mode"`
+		// Tri-state keys: absent keeps, null clears, a value sets.
+		ConnectionID      json.RawMessage `json:"connection_id"`
+		BillingReason     json.RawMessage `json:"billing_reason"`
+		BillingNote       json.RawMessage `json:"billing_note"`
+		RequestTimeout    json.RawMessage `json:"request_timeout_secs"`
+		StreamIdleTimeout json.RawMessage `json:"stream_idle_timeout_secs"`
+		ModelSyncMode     *string         `json:"model_sync_mode"`
+		ChangeNote        *string         `json:"change_note"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeLlmError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
+	if !ok {
+		return
+	}
 
 	updated := *p
+	updated.LastChangeNote = note
+	if body.ModelSyncMode != nil {
+		updated.ModelSyncMode = *body.ModelSyncMode
+	}
+	for raw, dst := range map[*json.RawMessage]**int64{
+		&body.RequestTimeout: &updated.RequestTimeout, &body.StreamIdleTimeout: &updated.StreamIdleTimeout,
+	} {
+		if *raw != nil {
+			*dst = nil
+			_ = json.Unmarshal(*raw, dst)
+		}
+	}
 	if body.Name != nil {
 		updated.Name = *body.Name
-	}
-	if body.BaseURL != nil {
-		updated.BaseURL = *body.BaseURL
 	}
 	if body.AuthType != nil {
 		updated.AuthType = *body.AuthType
 	}
-	if body.APIKey != nil {
-		updated.Credential = *body.APIKey
+	if body.APIKey != nil || len(body.Credentials) > 0 {
+		if !slices.Contains(fakeLlmRequestScopedAuth, updated.AuthType) {
+			writeLlmError(w, http.StatusBadRequest, "a provider cannot store its own key: create a credential "+
+				"(POST /admin/connections) and reference it with connection_id")
+			return
+		}
+	}
+	if body.ConnectionID != nil {
+		var connID *string
+		_ = json.Unmarshal(body.ConnectionID, &connID)
+		if connID == nil {
+			if p.ConnectionID != nil && !slices.Contains(fakeLlmRequestScopedAuth, updated.AuthType) {
+				writeLlmError(w, http.StatusBadRequest, "a provider cannot be detached from its credential: "+
+					"pick a different credential, or delete the provider")
+				return
+			}
+			updated.ConnectionID = nil
+		} else {
+			conn := f.connections[*connID]
+			if conn == nil {
+				writeLlmError(w, http.StatusNotFound, fmt.Sprintf("connection {id: %s} not found", *connID))
+				return
+			}
+			updated.ConnectionID = connID
+			updated.AuthType = conn.AuthType
+			// The credential's settings are the base on a (re)bind; the
+			// provider's own keys overlay them.
+			overlay := body.Settings
+			if len(overlay) == 0 || string(overlay) == "null" {
+				overlay = p.Settings
+			}
+			updated.Settings = fakeLlmMergeSettings(conn.Settings, overlay)
+		}
+	}
+	if body.BaseURL != nil {
+		if !validLlmBaseURL(w, *body.BaseURL, updated.ModelProvider, updated.AuthType) {
+			return
+		}
+		updated.BaseURL = *body.BaseURL
 	}
 	if body.Enabled != nil {
 		updated.Enabled = *body.Enabled
@@ -441,10 +886,28 @@ func (f *fakeLlmGatewayServer) updateProvider(w http.ResponseWriter, r *http.Req
 		if !ok {
 			return
 		}
+		if updated.ConnectionID != nil {
+			settings = fakeLlmMergeSettings(f.connections[*updated.ConnectionID].Settings, settings)
+		}
 		updated.Settings = settings
 	}
 	if body.EnforceHealthCheck != nil {
 		updated.EnforceHealthCheck = *body.EnforceHealthCheck
+	}
+	if body.BillingMode != nil {
+		updated.BillingMode = *body.BillingMode
+	}
+	if body.BillingReason != nil {
+		updated.BillingReason = nil
+		_ = json.Unmarshal(body.BillingReason, &updated.BillingReason)
+	}
+	if body.BillingNote != nil {
+		var note *string
+		_ = json.Unmarshal(body.BillingNote, &note)
+		updated.BillingNote = fakeLlmBillingNote(note)
+	}
+	if !validLlmBilling(w, &updated) || !validLlmProviderSync(w, &updated) {
+		return
 	}
 
 	*p = updated
@@ -452,35 +915,315 @@ func (f *fakeLlmGatewayServer) updateProvider(w http.ResponseWriter, r *http.Req
 }
 
 // seedProvider plants an openai provider out-of-band, as if created in the
-// app.
+// app, bound to a seeded connection.
 func (f *fakeLlmGatewayServer) seedProvider() *fakeLlmProvider {
+	conn := f.seedConnection("openai")
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := &fakeLlmProvider{
 		ID:                 f.newID("aaaa"),
 		Name:               "Seeded openai",
 		ModelProvider:      "openai",
-		AuthType:           fakeLlmDefaultAuthType("openai", nil),
-		BaseURL:            "https://upstream.example.com/v1",
+		AuthType:           conn.AuthType,
+		BaseURL:            conn.BaseURL,
+		ConnectionID:       &conn.ID,
 		Settings:           json.RawMessage("{}"),
 		Enabled:            true,
 		EnforceHealthCheck: true,
-		Credential:         "seeded-key",
+		BillingMode:        "per_token",
+		ModelSyncMode:      "off",
 	}
 	f.providers = append(f.providers, p)
 	return p
 }
 
-// providerCredential reads the stored (never-echoed) credential.
-func (f *fakeLlmGatewayServer) providerCredential(t *testing.T, id string) string {
+// --- connections ----------------------------------------------------------------
+
+type fakeLlmConnection struct {
+	ID            string
+	Name          string
+	ModelProvider string
+	AuthType      string
+	BaseURL       string
+	Settings      json.RawMessage
+	// Secret is the last api_key / credentials written. Stored to let tests
+	// assert the write-only round trip; never rendered into a response.
+	Secret         string
+	LastChangeNote *string
+}
+
+func connectionJSON(c *fakeLlmConnection) map[string]any {
+	out := map[string]any{
+		"id":                  c.ID,
+		"org_id":              fakeLlmOrgID,
+		"name":                c.Name,
+		"model_provider":      c.ModelProvider,
+		"auth_type":           c.AuthType,
+		"base_url":            c.BaseURL,
+		"secret_path":         fmt.Sprintf("orgs/%s/connections/%s", fakeLlmOrgID, c.ID),
+		"settings":            c.Settings,
+		"key_last4":           nil,
+		"stores_key_material": fakeLlmStoresKeyMaterial(c.AuthType),
+		"created_at":          fakeLlmTime,
+		"updated_at":          fakeLlmTime,
+		"last_change_note":    c.LastChangeNote,
+	}
+	if out["stores_key_material"] == true && len(c.Secret) >= 4 {
+		out["key_last4"] = c.Secret[len(c.Secret)-4:]
+	}
+	return out
+}
+
+// fakeLlmStoresKeyMaterial: the ambient-identity auth types hold no secret.
+func fakeLlmStoresKeyMaterial(authType string) bool {
+	return !slices.Contains([]string{
+		"aws_role", "google_adc", "google_service_account_impersonation", "claude_oauth", "codex_oauth",
+	}, authType)
+}
+
+// fakeLlmConnectionSecret mirrors the api-key arm of normalize_credentials:
+// API-key auth types need api_key or credentials; ambient ones need nothing.
+func fakeLlmConnectionSecret(w http.ResponseWriter, authType string, apiKey *string, credentials json.RawMessage) (string, bool) {
+	if len(credentials) > 0 && string(credentials) != "null" {
+		var obj map[string]any
+		if json.Unmarshal(credentials, &obj) != nil {
+			writeLlmError(w, http.StatusBadRequest, "credentials must be a JSON object")
+			return "", false
+		}
+		return string(credentials), true
+	}
+	if apiKey != nil && *apiKey != "" {
+		return *apiKey, true
+	}
+	if !fakeLlmStoresKeyMaterial(authType) {
+		return "", true
+	}
+	writeLlmError(w, http.StatusBadRequest, "api_key or credentials.key is required for API-key providers")
+	return "", false
+}
+
+// fakeLlmNormalizeConnectionSettings mirrors the Bedrock arm of
+// normalize_settings: it validates required keys and adds derived ones
+// (a generated external_id for aws_role, a defaulted model_api_family).
+func (f *fakeLlmGatewayServer) fakeLlmNormalizeConnectionSettings(w http.ResponseWriter, modelProvider, authType string, raw json.RawMessage) (json.RawMessage, bool) {
+	settings, ok := validLlmSettings(w, raw)
+	if !ok {
+		return nil, false
+	}
+	if modelProvider != "bedrock" {
+		return settings, true
+	}
+	obj := map[string]any{}
+	_ = json.Unmarshal(settings, &obj)
+	if s, _ := obj["region"].(string); s == "" {
+		writeLlmError(w, http.StatusBadRequest, "settings.region is required for Bedrock providers")
+		return nil, false
+	}
+	if authType == "aws_role" {
+		if s, _ := obj["iam_role_arn"].(string); s == "" {
+			writeLlmError(w, http.StatusBadRequest, "settings.iam_role_arn is required for aws_role Bedrock providers")
+			return nil, false
+		}
+		if _, ok := obj["external_id"]; !ok {
+			obj["external_id"] = f.newID("ffff")
+		}
+	}
+	if _, ok := obj["model_api_family"]; !ok {
+		obj["model_api_family"] = "bedrock_converse"
+	}
+	out, _ := json.Marshal(obj)
+	return out, true
+}
+
+func (f *fakeLlmGatewayServer) handleConnections(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	id := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/api/llm-gateway/admin/connections"), "/")
+	conn := f.connections[id]
+
+	switch {
+	case id == "" && r.Method == http.MethodPost:
+		f.createConnection(w, r)
+	case id == "" && r.Method == http.MethodGet:
+		items := make([]map[string]any, 0, len(f.connections))
+		for _, c := range f.connections {
+			items = append(items, connectionJSON(c))
+		}
+		_ = json.NewEncoder(w).Encode(items)
+	case conn == nil:
+		writeLlmError(w, http.StatusNotFound, fmt.Sprintf("connection {id: %s} not found", id))
+	case r.Method == http.MethodGet:
+		_ = json.NewEncoder(w).Encode(connectionJSON(conn))
+	case r.Method == http.MethodPut:
+		f.updateConnection(w, r, conn)
+	case r.Method == http.MethodDelete:
+		// BCP-3655: refuse while providers still read their key from it.
+		var users []string
+		for _, p := range f.providers {
+			if p.ConnectionID != nil && *p.ConnectionID == id {
+				users = append(users, p.Name)
+			}
+		}
+		if len(users) > 0 {
+			writeLlmError(w, http.StatusConflict, fmt.Sprintf(
+				"these credentials are in use by %d provider(s): %s", len(users), strings.Join(users, ", ")))
+			return
+		}
+		delete(f.connections, id)
+		_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (f *fakeLlmGatewayServer) createConnection(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name          string          `json:"name"`
+		ModelProvider string          `json:"model_provider"`
+		AuthType      *string         `json:"auth_type"`
+		BaseURL       string          `json:"base_url"`
+		APIKey        *string         `json:"api_key"`
+		Credentials   json.RawMessage `json:"credentials"`
+		Settings      json.RawMessage `json:"settings"`
+		ChangeNote    *string         `json:"change_note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeLlmError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
+	if !ok {
+		return
+	}
+	if !slices.Contains(fakeLlmModelProviders, body.ModelProvider) {
+		writeLlmError(w, http.StatusBadRequest, "unknown model provider: "+body.ModelProvider)
+		return
+	}
+	authType := fakeLlmDefaultAuthType(body.ModelProvider, body.AuthType)
+	if !validLlmBaseURL(w, body.BaseURL, body.ModelProvider, authType) {
+		return
+	}
+	settings, ok := f.fakeLlmNormalizeConnectionSettings(w, body.ModelProvider, authType, body.Settings)
+	if !ok {
+		return
+	}
+	secret, ok := fakeLlmConnectionSecret(w, authType, body.APIKey, body.Credentials)
+	if !ok {
+		return
+	}
+	c := &fakeLlmConnection{
+		ID:             f.newID("cccc"),
+		Name:           body.Name,
+		ModelProvider:  body.ModelProvider,
+		AuthType:       authType,
+		BaseURL:        body.BaseURL,
+		Settings:       settings,
+		Secret:         secret,
+		LastChangeNote: note,
+	}
+	f.connections[c.ID] = c
+	_ = json.NewEncoder(w).Encode(connectionJSON(c))
+}
+
+// updateConnection applies COALESCE semantics, and like production moves
+// every provider that was following the old endpoint.
+func (f *fakeLlmGatewayServer) updateConnection(w http.ResponseWriter, r *http.Request, c *fakeLlmConnection) {
+	var body struct {
+		Name        *string         `json:"name"`
+		BaseURL     *string         `json:"base_url"`
+		AuthType    *string         `json:"auth_type"`
+		APIKey      *string         `json:"api_key"`
+		Credentials json.RawMessage `json:"credentials"`
+		Settings    json.RawMessage `json:"settings"`
+		ChangeNote  *string         `json:"change_note"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeLlmError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
+	if !ok {
+		return
+	}
+	updated := *c
+	updated.LastChangeNote = note
+	if body.Name != nil {
+		updated.Name = *body.Name
+	}
+	if body.AuthType != nil {
+		updated.AuthType = *body.AuthType
+	}
+	if body.BaseURL != nil {
+		if !validLlmBaseURL(w, *body.BaseURL, c.ModelProvider, updated.AuthType) {
+			return
+		}
+		updated.BaseURL = *body.BaseURL
+	}
+	if len(body.Settings) > 0 && string(body.Settings) != "null" {
+		// Stored derived keys survive a re-save that omits them.
+		merged := fakeLlmMergeSettings(c.Settings, body.Settings)
+		settings, ok := f.fakeLlmNormalizeConnectionSettings(w, c.ModelProvider, updated.AuthType, merged)
+		if !ok {
+			return
+		}
+		updated.Settings = settings
+	}
+	if body.APIKey != nil || len(body.Credentials) > 0 {
+		secret, ok := fakeLlmConnectionSecret(w, updated.AuthType, body.APIKey, body.Credentials)
+		if !ok {
+			return
+		}
+		updated.Secret = secret
+	}
+	for _, p := range f.providers {
+		if p.ConnectionID != nil && *p.ConnectionID == c.ID && p.BaseURL == c.BaseURL {
+			p.BaseURL = updated.BaseURL
+		}
+	}
+	*c = updated
+	_ = json.NewEncoder(w).Encode(connectionJSON(c))
+}
+
+// seedConnection plants an API-key connection out-of-band.
+func (f *fakeLlmGatewayServer) seedConnection(modelProvider string) *fakeLlmConnection {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := &fakeLlmConnection{
+		ID:            f.newID("cccc"),
+		Name:          "Seeded " + modelProvider + " key",
+		ModelProvider: modelProvider,
+		AuthType:      fakeLlmDefaultAuthType(modelProvider, nil),
+		BaseURL:       "https://upstream.example.com",
+		Settings:      json.RawMessage("{}"),
+		Secret:        "seeded-key",
+	}
+	f.connections[c.ID] = c
+	return c
+}
+
+// connectionSecret reads a connection's stored (never-echoed) secret.
+func (f *fakeLlmGatewayServer) connectionSecret(t *testing.T, id string) string {
 	t.Helper()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	p := f.findProvider(id)
-	if p == nil {
-		t.Fatalf("fake has no provider %q", id)
+	c := f.connections[id]
+	if c == nil {
+		t.Fatalf("fake has no connection %q", id)
 	}
-	return p.Credential
+	return c.Secret
+}
+
+// checkAllLlmConnectionsDeleted is the CheckDestroy for connection tests.
+func checkAllLlmConnectionsDeleted(fake *fakeLlmGatewayServer) resource.TestCheckFunc {
+	return func(*terraform.State) error {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		for _, c := range fake.connections {
+			return fmt.Errorf("LLM connection %s (%s) was not deleted on destroy", c.ID, c.Name)
+		}
+		return nil
+	}
 }
 
 // markProviderDeleted removes a stored provider out-of-band.
@@ -520,6 +1263,43 @@ func (f *fakeLlmGatewayServer) findMapping(id string) *fakeLlmModelMapping {
 	return nil
 }
 
+// fakeReasoningEffortRouteError is the platform's 400 for
+// reasoning_effort_support on a route row.
+const fakeReasoningEffortRouteError = "reasoning_effort_support is set on the model itself (kind: model), " +
+	"not on a route target; every route to the model inherits it"
+
+// fakeContextWindowRouteError and fakeContextWindowRangeError are the
+// platform's 400s for context_window_override_tokens.
+const (
+	fakeContextWindowRouteError = "context_window_override_tokens is set on the model itself (Providers → Models), " +
+		"not on a route target; every route to the model inherits it"
+	fakeContextWindowRangeError = "context_window_override_tokens must be between 1 and 10000000"
+)
+
+func fakeContextWindowKey(providerID, upstream string) string { return providerID + "/" + upstream }
+
+func fakeContextWindowInRange(tokens int64) bool { return tokens >= 1 && tokens <= 10_000_000 }
+
+// resolveContextWindow resolves a row's window as the org-wide listing does:
+// the override on the model's own row (which a route inherits), then the
+// catalog, then the provider's public list. Callers hold f.mu.
+func (f *fakeLlmGatewayServer) resolveContextWindow(m *fakeLlmModelMapping) (any, any) {
+	for _, anchor := range f.mappings {
+		if anchor.Kind == "model" && anchor.ProviderID == m.ProviderID && anchor.UpstreamModel == m.UpstreamModel &&
+			anchor.ContextWindowOverrideTokens != nil {
+			return *anchor.ContextWindowOverrideTokens, "override"
+		}
+	}
+	key := fakeContextWindowKey(m.ProviderID, m.UpstreamModel)
+	if tokens, ok := f.catalogContextWindows[key]; ok {
+		return tokens, "catalog"
+	}
+	if tokens, ok := f.providerListContextWindows[key]; ok {
+		return tokens, "provider_list"
+	}
+	return nil, nil
+}
+
 func mappingJSON(f *fakeLlmGatewayServer, m *fakeLlmModelMapping, withProvider bool) map[string]any {
 	out := map[string]any{
 		"id":                         m.ID,
@@ -531,9 +1311,24 @@ func mappingJSON(f *fakeLlmGatewayServer, m *fakeLlmModelMapping, withProvider b
 		"retry_on_429_count":         m.RetryOn429Count,
 		"retry_on_429_max_wait_secs": m.RetryOn429MaxWaitSecs,
 		"bare_alias":                 m.BareAlias,
+		"kind":                       m.Kind,
 		"stream_idle_timeout_secs":   m.StreamIdleTimeoutSecs,
 		"request_timeout_secs":       m.RequestTimeoutSecs,
+		"last_change_note":           m.LastChangeNote,
 	}
+	if !f.predatesReasoningEffort {
+		out["reasoning_effort_support"] = m.ReasoningEffortSupport
+	}
+	if !f.predatesContextWindow {
+		out["context_window_override_tokens"] = m.ContextWindowOverrideTokens
+		// Only the org-wide listing resolves the window; the create and
+		// update responses (a bare ModelMapping) have no such fields.
+		if withProvider {
+			out["context_window_tokens"], out["context_window_source"] = f.resolveContextWindow(m)
+		}
+	}
+	raw, _ := json.Marshal(m.Cooldown)
+	_ = json.Unmarshal(raw, &out)
 	if withProvider {
 		// The org-wide listing wraps rows with provider annotations the
 		// provider must ignore.
@@ -568,6 +1363,7 @@ func (f *fakeLlmGatewayServer) handleModelMappings(w http.ResponseWriter, r *htt
 		for i, m := range f.mappings {
 			if m.ID == id {
 				f.mappings = append(f.mappings[:i], f.mappings[i+1:]...)
+				f.forgetRouteGroupAliasIfGone(m.ModelAlias)
 				_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true})
 				return
 			}
@@ -587,8 +1383,8 @@ func validLlmMappingRanges(w http.ResponseWriter, retryCount, retryMaxWait int64
 		writeLlmError(w, http.StatusBadRequest, "retry_on_429_max_wait_secs must be between 0 and 180")
 		return false
 	}
-	if streamIdle != nil && (*streamIdle < 1 || *streamIdle > 120) {
-		writeLlmError(w, http.StatusBadRequest, "stream_idle_timeout_secs must be between 1 and 120")
+	if streamIdle != nil && (*streamIdle < 1 || *streamIdle > 300) {
+		writeLlmError(w, http.StatusBadRequest, "stream_idle_timeout_secs must be between 1 and 300")
 		return false
 	}
 	if requestTimeout != nil && (*requestTimeout < 1 || *requestTimeout > 600) {
@@ -600,19 +1396,36 @@ func validLlmMappingRanges(w http.ResponseWriter, retryCount, retryMaxWait int64
 
 func (f *fakeLlmGatewayServer) createModelMapping(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ProviderID            string `json:"provider_id"`
-		ModelAlias            string `json:"model_alias"`
-		UpstreamModel         string `json:"upstream_model"`
-		Enabled               *bool  `json:"enabled"`
-		Priority              int64  `json:"priority"`
-		RetryOn429Count       int64  `json:"retry_on_429_count"`
-		RetryOn429MaxWaitSecs int64  `json:"retry_on_429_max_wait_secs"`
-		BareAlias             *bool  `json:"bare_alias"`
-		StreamIdleTimeoutSecs *int64 `json:"stream_idle_timeout_secs"`
-		RequestTimeoutSecs    *int64 `json:"request_timeout_secs"`
+		Kind                  *string `json:"kind"`
+		ProviderID            string  `json:"provider_id"`
+		ModelAlias            string  `json:"model_alias"`
+		UpstreamModel         string  `json:"upstream_model"`
+		Enabled               *bool   `json:"enabled"`
+		Priority              int64   `json:"priority"`
+		RetryOn429Count       int64   `json:"retry_on_429_count"`
+		RetryOn429MaxWaitSecs int64   `json:"retry_on_429_max_wait_secs"`
+		BareAlias             *bool   `json:"bare_alias"`
+		StreamIdleTimeoutSecs *int64  `json:"stream_idle_timeout_secs"`
+		RequestTimeoutSecs    *int64  `json:"request_timeout_secs"`
+		// Upsert semantics: a value sets it; omitted or null keeps it.
+		ReasoningEffortSupport *bool `json:"reasoning_effort_support"`
+		// Upsert semantics too: a value sets it; omitted or null keeps it.
+		ContextWindowOverrideTokens *int64  `json:"context_window_override_tokens"`
+		ChangeNote                  *string `json:"change_note"`
+		fakeLlmCooldownPatch
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeLlmError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if f.predatesReasoningEffort {
+		body.ReasoningEffortSupport = nil
+	}
+	if f.predatesContextWindow {
+		body.ContextWindowOverrideTokens = nil
+	}
+	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
+	if !ok {
 		return
 	}
 	if !validLlmMappingRanges(w, body.RetryOn429Count, body.RetryOn429MaxWaitSecs,
@@ -629,17 +1442,53 @@ func (f *fakeLlmGatewayServer) createModelMapping(w http.ResponseWriter, r *http
 	if body.Enabled != nil {
 		enabled = *body.Enabled
 	}
+	kind := "route"
+	switch {
+	case body.Kind != nil:
+		kind = *body.Kind
+		if kind != "model" && kind != "route" {
+			writeLlmError(w, http.StatusBadRequest, "kind must be 'model' or 'route'")
+			return
+		}
+	case body.ModelAlias == body.UpstreamModel && (body.BareAlias == nil || !*body.BareAlias):
+		kind = "model"
+	}
 	alias1to1 := body.ModelAlias == body.UpstreamModel
-	bareAlias := !alias1to1
-	if body.BareAlias != nil {
+	if kind == "model" {
+		if !alias1to1 {
+			writeLlmError(w, http.StatusBadRequest,
+				"a model enablement must be named after its model (model_alias == upstream_model)")
+			return
+		}
+		if body.BareAlias != nil && *body.BareAlias {
+			writeLlmError(w, http.StatusBadRequest, "an enablement is never bare-callable; create a route instead")
+			return
+		}
+	}
+	if body.ReasoningEffortSupport != nil && kind != "model" {
+		writeLlmError(w, http.StatusBadRequest, fakeReasoningEffortRouteError)
+		return
+	}
+	if body.ContextWindowOverrideTokens != nil {
+		if kind != "model" {
+			writeLlmError(w, http.StatusBadRequest, fakeContextWindowRouteError)
+			return
+		}
+		if !fakeContextWindowInRange(*body.ContextWindowOverrideTokens) {
+			writeLlmError(w, http.StatusBadRequest, fakeContextWindowRangeError)
+			return
+		}
+	}
+	// Bare-callable by default for routes, never for enablements.
+	bareAlias := kind == "route"
+	if body.BareAlias != nil && kind == "route" {
 		bareAlias = *body.BareAlias
 	}
 
 	// The anchor is the 1:1 enablement row for (provider, upstream).
 	var anchor *fakeLlmModelMapping
 	for _, m := range f.mappings {
-		if m.ProviderID == body.ProviderID && m.UpstreamModel == body.UpstreamModel &&
-			m.ModelAlias == m.UpstreamModel {
+		if m.ProviderID == body.ProviderID && m.UpstreamModel == body.UpstreamModel && m.Kind == "model" {
 			anchor = m
 			break
 		}
@@ -647,7 +1496,7 @@ func (f *fakeLlmGatewayServer) createModelMapping(w http.ResponseWriter, r *http
 
 	// Orphan-alias guard (BCP-2920): a custom alias without its 1:1
 	// enablement would never resolve at request time.
-	if !alias1to1 && anchor == nil {
+	if kind == "route" && !alias1to1 && anchor == nil {
 		writeLlmError(w, http.StatusBadRequest, fmt.Sprintf(
 			"Cannot route to '%s' on this provider: the model is not enabled. "+
 				"Enable it under LLM Configuration → Models first, then create the route.",
@@ -657,7 +1506,15 @@ func (f *fakeLlmGatewayServer) createModelMapping(w http.ResponseWriter, r *http
 
 	// PATCH-or-create for 1:1 rows: a second POST folds into the existing
 	// anchor instead of duplicating.
-	if alias1to1 && anchor != nil {
+	if kind == "model" && anchor != nil {
+		// Upsert-only for the cooldown policy: omitted keys keep the stored
+		// value rather than resetting it.
+		cooldown := anchor.Cooldown.apply(body.fakeLlmCooldownPatch)
+		if !validLlmCooldown(w, cooldown) {
+			return
+		}
+		anchor.Cooldown = cooldown
+		anchor.LastChangeNote = note
 		anchor.Enabled = enabled
 		anchor.Priority = body.Priority
 		anchor.RetryOn429Count = body.RetryOn429Count
@@ -668,6 +1525,12 @@ func (f *fakeLlmGatewayServer) createModelMapping(w http.ResponseWriter, r *http
 		}
 		if body.RequestTimeoutSecs != nil {
 			anchor.RequestTimeoutSecs = *body.RequestTimeoutSecs
+		}
+		if body.ReasoningEffortSupport != nil {
+			anchor.ReasoningEffortSupport = body.ReasoningEffortSupport
+		}
+		if body.ContextWindowOverrideTokens != nil {
+			anchor.ContextWindowOverrideTokens = body.ContextWindowOverrideTokens
 		}
 		_ = json.NewEncoder(w).Encode(mappingJSON(f, anchor, false))
 		return
@@ -682,19 +1545,28 @@ func (f *fakeLlmGatewayServer) createModelMapping(w http.ResponseWriter, r *http
 	if body.RequestTimeoutSecs != nil {
 		requestTimeout = *body.RequestTimeoutSecs
 	}
+	cooldown := fakeLlmCooldownDefaults.apply(body.fakeLlmCooldownPatch)
+	if !validLlmCooldown(w, cooldown) {
+		return
+	}
 
 	m := &fakeLlmModelMapping{
-		ID:                    f.newID("bbbb"),
-		ProviderID:            body.ProviderID,
-		ModelAlias:            body.ModelAlias,
-		UpstreamModel:         body.UpstreamModel,
-		Enabled:               enabled,
-		Priority:              body.Priority,
-		RetryOn429Count:       body.RetryOn429Count,
-		RetryOn429MaxWaitSecs: body.RetryOn429MaxWaitSecs,
-		BareAlias:             bareAlias,
-		StreamIdleTimeoutSecs: streamIdle,
-		RequestTimeoutSecs:    requestTimeout,
+		Kind:                        kind,
+		ID:                          f.newID("bbbb"),
+		ProviderID:                  body.ProviderID,
+		ModelAlias:                  body.ModelAlias,
+		UpstreamModel:               body.UpstreamModel,
+		Enabled:                     enabled,
+		Priority:                    body.Priority,
+		RetryOn429Count:             body.RetryOn429Count,
+		RetryOn429MaxWaitSecs:       body.RetryOn429MaxWaitSecs,
+		BareAlias:                   bareAlias,
+		StreamIdleTimeoutSecs:       streamIdle,
+		RequestTimeoutSecs:          requestTimeout,
+		ReasoningEffortSupport:      body.ReasoningEffortSupport,
+		ContextWindowOverrideTokens: body.ContextWindowOverrideTokens,
+		Cooldown:                    cooldown,
+		LastChangeNote:              note,
 	}
 	f.mappings = append(f.mappings, m)
 	_ = json.NewEncoder(w).Encode(mappingJSON(f, m, false))
@@ -717,13 +1589,71 @@ func (f *fakeLlmGatewayServer) updateModelMapping(w http.ResponseWriter, r *http
 		BareAlias             *bool   `json:"bare_alias"`
 		StreamIdleTimeoutSecs *int64  `json:"stream_idle_timeout_secs"`
 		RequestTimeoutSecs    *int64  `json:"request_timeout_secs"`
+		// Tri-state: omitted keeps, null clears (back to detection), a bool sets.
+		ReasoningEffortSupport json.RawMessage `json:"reasoning_effort_support"`
+		// Tri-state: omitted keeps, null clears the override, a number sets it.
+		ContextWindowOverrideTokens json.RawMessage `json:"context_window_override_tokens"`
+		ChangeNote                  *string         `json:"change_note"`
+		fakeLlmCooldownPatch
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeLlmError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if f.predatesReasoningEffort {
+		body.ReasoningEffortSupport = nil
+	}
+	if f.predatesContextWindow {
+		body.ContextWindowOverrideTokens = nil
+	}
+	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
+	if !ok {
+		return
+	}
+
+	reasoningSet := len(body.ReasoningEffortSupport) > 0
+	var reasoning *bool
+	if reasoningSet {
+		if err := json.Unmarshal(body.ReasoningEffortSupport, &reasoning); err != nil {
+			writeLlmError(w, http.StatusBadRequest, "reasoning_effort_support must be a boolean or null")
+			return
+		}
+		if reasoning != nil && m.Kind != "model" {
+			writeLlmError(w, http.StatusBadRequest, fakeReasoningEffortRouteError)
+			return
+		}
+	}
+
+	contextWindowSet := len(body.ContextWindowOverrideTokens) > 0
+	contextWindow := m.ContextWindowOverrideTokens
+	if contextWindowSet {
+		contextWindow = nil
+		if err := json.Unmarshal(body.ContextWindowOverrideTokens, &contextWindow); err != nil {
+			writeLlmError(w, http.StatusBadRequest, "context_window_override_tokens must be an integer or null")
+			return
+		}
+		// Range-checked only when this write sets it, as the platform does.
+		if contextWindow != nil && !fakeContextWindowInRange(*contextWindow) {
+			writeLlmError(w, http.StatusBadRequest, fakeContextWindowRangeError)
+			return
+		}
+	}
+	// The kind rule applies to the merged value, so a null on a route is fine.
+	if contextWindow != nil && m.Kind != "model" {
+		writeLlmError(w, http.StatusBadRequest, fakeContextWindowRouteError)
+		return
+	}
+
+	if m.Kind == "model" && ((body.ModelAlias != nil && *body.ModelAlias != m.ModelAlias) ||
+		(body.UpstreamModel != nil && *body.UpstreamModel != m.UpstreamModel) ||
+		(body.BareAlias != nil && *body.BareAlias != m.BareAlias)) {
+		writeLlmError(w, http.StatusBadRequest,
+			"an enablement cannot be renamed, repointed or made bare-callable; use a route")
+		return
+	}
 
 	updated := *m
+	updated.LastChangeNote = note
 	if body.ModelAlias != nil {
 		updated.ModelAlias = *body.ModelAlias
 	}
@@ -751,14 +1681,24 @@ func (f *fakeLlmGatewayServer) updateModelMapping(w http.ResponseWriter, r *http
 	if body.RequestTimeoutSecs != nil {
 		updated.RequestTimeoutSecs = *body.RequestTimeoutSecs
 	}
+	if reasoningSet {
+		updated.ReasoningEffortSupport = reasoning
+	}
+	updated.ContextWindowOverrideTokens = contextWindow
 	retryCount := updated.RetryOn429Count
 	retryMaxWait := updated.RetryOn429MaxWaitSecs
 	if !validLlmMappingRanges(w, retryCount, retryMaxWait,
 		&updated.StreamIdleTimeoutSecs, &updated.RequestTimeoutSecs) {
 		return
 	}
+	updated.Cooldown = updated.Cooldown.apply(body.fakeLlmCooldownPatch)
+	if !validLlmCooldown(w, updated.Cooldown) {
+		return
+	}
 
+	previousAlias := m.ModelAlias
 	*m = updated
+	f.renameRouteGroupAlias(previousAlias, m.ModelAlias)
 	_ = json.NewEncoder(w).Encode(mappingJSON(f, m, false))
 }
 
@@ -770,6 +1710,7 @@ func (f *fakeLlmGatewayServer) markMappingDeleted(t *testing.T, id string) {
 	for i, m := range f.mappings {
 		if m.ID == id {
 			f.mappings = append(f.mappings[:i], f.mappings[i+1:]...)
+			f.forgetRouteGroupAliasIfGone(m.ModelAlias)
 			return
 		}
 	}
@@ -804,22 +1745,59 @@ func (f *fakeLlmGatewayServer) findPolicy(id string) *fakeLlmModelAccessPolicy {
 	return nil
 }
 
+// fakeLlmFirstOrNil mirrors the first element of a binding into the
+// single-entity field, or null when the binding is empty.
+func fakeLlmFirstOrNil(vals []string) any {
+	if len(vals) == 0 {
+		return nil
+	}
+	return vals[0]
+}
+
+// fakeLlmBinding resolves a write's binding the way the platform does: the
+// lists win, and a lone single-entity field is promoted into a one-element
+// list. When both are sent, scope_id must be the first element of scope_ids.
+// ok is false when the write names no binding at all.
+func fakeLlmBinding(list *[]string, single *string) (vals []string, ok bool, err string) {
+	if list != nil && single != nil && (len(*list) == 0 || (*list)[0] != *single) {
+		return nil, true, "scope_id must be the first element of scope_ids"
+	}
+	if list != nil {
+		return *list, true, ""
+	}
+	if single != nil {
+		return []string{*single}, true, ""
+	}
+	return nil, false, ""
+}
+
 func modelAccessJSON(p *fakeLlmModelAccessPolicy) map[string]any {
 	targets := p.Targets
 	if targets == nil {
 		targets = []json.RawMessage{}
 	}
+	scopeIDs := p.ScopeIDs
+	if scopeIDs == nil {
+		scopeIDs = []string{}
+	}
+	scopeValues := p.ScopeValues
+	if scopeValues == nil {
+		scopeValues = []string{}
+	}
 	return map[string]any{
-		"id":           p.ID,
-		"org_id":       fakeLlmOrgID,
-		"name":         p.Name,
-		"scope_type":   p.ScopeType,
-		"scope_id":     p.ScopeID,
-		"scope_value":  p.ScopeValue,
-		"policy_type":  p.PolicyType,
-		"targets":      targets,
-		"traffic_type": p.TrafficType,
-		"enabled":      p.Enabled,
+		"id":               p.ID,
+		"org_id":           fakeLlmOrgID,
+		"name":             p.Name,
+		"scope_type":       p.ScopeType,
+		"scope_id":         fakeLlmFirstOrNil(scopeIDs),
+		"scope_ids":        scopeIDs,
+		"scope_value":      fakeLlmFirstOrNil(scopeValues),
+		"scope_values":     scopeValues,
+		"policy_type":      p.PolicyType,
+		"targets":          targets,
+		"traffic_type":     p.TrafficType,
+		"enabled":          p.Enabled,
+		"last_change_note": p.LastChangeNote,
 	}
 }
 
@@ -837,6 +1815,7 @@ func validLlmModelAccessTargets(w http.ResponseWriter, targets []json.RawMessage
 			Alias      *string `json:"alias"`
 			Model      *string `json:"model"`
 			ProviderID *string `json:"provider_id"`
+			GroupID    *string `json:"group_id"`
 		}
 		if err := json.Unmarshal(raw, &t); err != nil {
 			writeLlmError(w, http.StatusBadRequest, "malformed target: "+err.Error())
@@ -845,6 +1824,13 @@ func validLlmModelAccessTargets(w http.ResponseWriter, targets []json.RawMessage
 		if t.ProviderID != nil && !fakeLlmUUIDRe.MatchString(*t.ProviderID) {
 			http.Error(w, fmt.Sprintf(
 				"Failed to deserialize the JSON body into the target type: targets[%d].provider_id: UUID parsing failed", i),
+				http.StatusUnprocessableEntity)
+			return false
+		}
+		// group_id is a Uuid too; like provider_id, existence is not checked.
+		if t.GroupID != nil && !fakeLlmUUIDRe.MatchString(*t.GroupID) {
+			http.Error(w, fmt.Sprintf(
+				"Failed to deserialize the JSON body into the target type: targets[%d].group_id: UUID parsing failed", i),
 				http.StatusUnprocessableEntity)
 			return false
 		}
@@ -858,6 +1844,8 @@ func validLlmModelAccessTargets(w http.ResponseWriter, targets []json.RawMessage
 			ok = t.ProviderID != nil
 		case "provider_model":
 			ok = t.ProviderID != nil && t.Model != nil
+		case "route_group":
+			ok = t.GroupID != nil
 		}
 		if !ok {
 			writeLlmError(w, http.StatusBadRequest,
@@ -903,14 +1891,21 @@ func (f *fakeLlmGatewayServer) createModelAccess(w http.ResponseWriter, r *http.
 	var body struct {
 		Name        string            `json:"name"`
 		ScopeType   string            `json:"scope_type"`
+		ScopeIDs    *[]string         `json:"scope_ids"`
 		ScopeID     *string           `json:"scope_id"`
+		ScopeValues *[]string         `json:"scope_values"`
 		ScopeValue  *string           `json:"scope_value"`
 		PolicyType  string            `json:"policy_type"`
 		Targets     []json.RawMessage `json:"targets"`
 		TrafficType *string           `json:"traffic_type"`
+		ChangeNote  *string           `json:"change_note"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeLlmError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
+	if !ok {
 		return
 	}
 	if len(body.Targets) == 0 {
@@ -931,21 +1926,33 @@ func (f *fakeLlmGatewayServer) createModelAccess(w http.ResponseWriter, r *http.
 		return
 	}
 
+	ids, _, err := fakeLlmBinding(body.ScopeIDs, body.ScopeID)
+	if err != "" {
+		writeLlmError(w, http.StatusBadRequest, err)
+		return
+	}
+	values, _, err := fakeLlmBinding(body.ScopeValues, body.ScopeValue)
+	if err != "" {
+		writeLlmError(w, http.StatusBadRequest, err)
+		return
+	}
+
 	trafficType := "llm"
 	if body.TrafficType != nil {
 		trafficType = *body.TrafficType
 	}
 
 	p := &fakeLlmModelAccessPolicy{
-		ID:          f.newID("cccc"),
-		Name:        body.Name,
-		ScopeType:   body.ScopeType,
-		ScopeID:     body.ScopeID,
-		ScopeValue:  body.ScopeValue,
-		PolicyType:  body.PolicyType,
-		Targets:     body.Targets,
-		TrafficType: trafficType,
-		Enabled:     true, // create has no enabled field
+		ID:             f.newID("cccc"),
+		Name:           body.Name,
+		ScopeType:      body.ScopeType,
+		ScopeIDs:       ids,
+		ScopeValues:    values,
+		PolicyType:     body.PolicyType,
+		Targets:        body.Targets,
+		TrafficType:    trafficType,
+		Enabled:        true, // create has no enabled field
+		LastChangeNote: note,
 	}
 	f.policies = append(f.policies, p)
 	_ = json.NewEncoder(w).Encode(modelAccessJSON(p))
@@ -961,15 +1968,22 @@ func (f *fakeLlmGatewayServer) updateModelAccess(w http.ResponseWriter, r *http.
 	var body struct {
 		Name        *string            `json:"name"`
 		ScopeType   *string            `json:"scope_type"`
+		ScopeIDs    *[]string          `json:"scope_ids"`
 		ScopeID     *string            `json:"scope_id"`
+		ScopeValues *[]string          `json:"scope_values"`
 		ScopeValue  *string            `json:"scope_value"`
 		PolicyType  *string            `json:"policy_type"`
 		Targets     *[]json.RawMessage `json:"targets"`
 		TrafficType *string            `json:"traffic_type"`
 		Enabled     *bool              `json:"enabled"`
+		ChangeNote  *string            `json:"change_note"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeLlmError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
+	if !ok {
 		return
 	}
 	if body.ScopeType != nil && !slices.Contains(fakeLlmModelAccessScopeTypes, *body.ScopeType) {
@@ -999,11 +2013,17 @@ func (f *fakeLlmGatewayServer) updateModelAccess(w http.ResponseWriter, r *http.
 	if body.ScopeType != nil {
 		p.ScopeType = *body.ScopeType
 	}
-	if body.ScopeID != nil {
-		p.ScopeID = body.ScopeID
+	if ids, ok, err := fakeLlmBinding(body.ScopeIDs, body.ScopeID); err != "" {
+		writeLlmError(w, http.StatusBadRequest, err)
+		return
+	} else if ok {
+		p.ScopeIDs = ids
 	}
-	if body.ScopeValue != nil {
-		p.ScopeValue = body.ScopeValue
+	if values, ok, err := fakeLlmBinding(body.ScopeValues, body.ScopeValue); err != "" {
+		writeLlmError(w, http.StatusBadRequest, err)
+		return
+	} else if ok {
+		p.ScopeValues = values
 	}
 	if body.PolicyType != nil {
 		p.PolicyType = *body.PolicyType
@@ -1018,6 +2038,7 @@ func (f *fakeLlmGatewayServer) updateModelAccess(w http.ResponseWriter, r *http.
 		p.Enabled = *body.Enabled
 	}
 
+	p.LastChangeNote = note
 	_ = json.NewEncoder(w).Encode(modelAccessJSON(p))
 }
 
@@ -1060,28 +2081,36 @@ func (f *fakeLlmGatewayServer) findRateLimit(id string) *fakeLlmRateLimit {
 
 func rateLimitJSON(p *fakeLlmRateLimit) map[string]any {
 	return map[string]any{
-		"id":                  p.ID,
-		"org_id":              fakeLlmOrgID,
-		"name":                p.Name,
-		"scope_type":          p.ScopeType,
-		"scope_id":            p.ScopeID,
-		"scope_value":         p.ScopeValue,
-		"requests_per_minute": p.RequestsPerMinute,
-		"tokens_per_minute":   p.TokensPerMinute,
-		"traffic_type":        p.TrafficType,
-		"enabled":             p.Enabled,
+		"id":                    p.ID,
+		"org_id":                fakeLlmOrgID,
+		"name":                  p.Name,
+		"scope_type":            p.ScopeType,
+		"scope_id":              p.ScopeID,
+		"scope_value":           p.ScopeValue,
+		"requests_per_minute":   p.RequestsPerMinute,
+		"tokens_per_minute":     p.TokensPerMinute,
+		"member_of_group":       p.MemberOfGroup,
+		"traffic_type":          p.TrafficType,
+		"enabled":               p.Enabled,
+		"target_provider_id":    p.Targets.ProviderID,
+		"target_upstream_model": p.Targets.UpstreamModel,
+		"target_model_alias":    p.Targets.ModelAlias,
+		"target_mcp_server_id":  p.Targets.McpServerID,
+		"last_change_note":      p.LastChangeNote,
 	}
 }
 
 // rateLimitScopeTaken mirrors the rate_limit_policies_scope_unique_idx
-// (org, scope_type, scope_id, scope_value, traffic_type).
-func (f *fakeLlmGatewayServer) rateLimitScopeTaken(scopeType string, scopeID, scopeValue *string, trafficType, excludeID string) bool {
+// (org, scope_type, scope_id, scope_value, traffic_type, member_of_group, the
+// four targets — V74).
+func (f *fakeLlmGatewayServer) rateLimitScopeTaken(scopeType string, scopeID, scopeValue *string, trafficType string, memberOfGroup *string, targets fakeLlmTargets, excludeID string) bool {
 	for _, p := range f.rateLimits {
 		if p.ID == excludeID {
 			continue
 		}
 		if p.ScopeType == scopeType && strPtrEq(p.ScopeID, scopeID) &&
-			strPtrEq(p.ScopeValue, scopeValue) && p.TrafficType == trafficType {
+			strPtrEq(p.ScopeValue, scopeValue) && p.TrafficType == trafficType &&
+			strPtrEq(p.MemberOfGroup, memberOfGroup) && p.Targets.eq(targets) {
 			return true
 		}
 	}
@@ -1097,6 +2126,29 @@ func strPtrEq(a, b *string) bool {
 		bv = *b
 	}
 	return av == bv
+}
+
+// fakeMemberOfGroupShape mirrors production's normalize_member_of_group (trim,
+// blank means absent) and validate_member_of_group_shape (the filter is only
+// valid on a broad user-scoped rule). It writes the 400 and returns false on a
+// rejected shape.
+func fakeMemberOfGroupShape(w http.ResponseWriter, raw *string, scopeType string, scopeID, scopeValue *string) (*string, bool) {
+	if raw == nil || strings.TrimSpace(*raw) == "" {
+		return nil, true
+	}
+	group := strings.TrimSpace(*raw)
+	switch {
+	case scopeType != "user":
+		writeLlmError(w, http.StatusBadRequest, "member_of_group requires scope_type=user")
+		return nil, false
+	case scopeID != nil:
+		writeLlmError(w, http.StatusBadRequest, "member_of_group cannot be combined with scope_id")
+		return nil, false
+	case scopeValue != nil:
+		writeLlmError(w, http.StatusBadRequest, "member_of_group cannot be combined with scope_value")
+		return nil, false
+	}
+	return &group, true
 }
 
 func (f *fakeLlmGatewayServer) handleRateLimits(w http.ResponseWriter, r *http.Request) {
@@ -1138,7 +2190,10 @@ func (f *fakeLlmGatewayServer) createRateLimit(w http.ResponseWriter, r *http.Re
 		ScopeValue        *string `json:"scope_value"`
 		RequestsPerMinute *int64  `json:"requests_per_minute"`
 		TokensPerMinute   *int64  `json:"tokens_per_minute"`
+		MemberOfGroup     *string `json:"member_of_group"`
 		TrafficType       *string `json:"traffic_type"`
+		ChangeNote        *string `json:"change_note"`
+		fakeLlmTargets
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeLlmError(w, http.StatusBadRequest, err.Error())
@@ -1149,12 +2204,23 @@ func (f *fakeLlmGatewayServer) createRateLimit(w http.ResponseWriter, r *http.Re
 			"at least one of requests_per_minute or tokens_per_minute is required")
 		return
 	}
+	group, ok := fakeMemberOfGroupShape(w, body.MemberOfGroup, body.ScopeType, body.ScopeID, body.ScopeValue)
+	if !ok {
+		return
+	}
 
 	trafficType := "all"
 	if body.TrafficType != nil {
 		trafficType = *body.TrafficType
 	}
-	if f.rateLimitScopeTaken(body.ScopeType, body.ScopeID, body.ScopeValue, trafficType, "") {
+	if !validLlmTargetShape(w, body.fakeLlmTargets, trafficType) {
+		return
+	}
+	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
+	if !ok {
+		return
+	}
+	if f.rateLimitScopeTaken(body.ScopeType, body.ScopeID, body.ScopeValue, trafficType, group, body.fakeLlmTargets, "") {
 		writeLlmError(w, http.StatusConflict,
 			"A policy with this scope and traffic type already exists.")
 		return
@@ -1168,8 +2234,11 @@ func (f *fakeLlmGatewayServer) createRateLimit(w http.ResponseWriter, r *http.Re
 		ScopeValue:        body.ScopeValue,
 		RequestsPerMinute: body.RequestsPerMinute,
 		TokensPerMinute:   body.TokensPerMinute,
+		MemberOfGroup:     group,
 		TrafficType:       trafficType,
 		Enabled:           true, // create has no enabled field
+		Targets:           body.fakeLlmTargets,
+		LastChangeNote:    note,
 	}
 	f.rateLimits = append(f.rateLimits, p)
 	_ = json.NewEncoder(w).Encode(rateLimitJSON(p))
@@ -1177,7 +2246,9 @@ func (f *fakeLlmGatewayServer) createRateLimit(w http.ResponseWriter, r *http.Re
 
 // updateRateLimit applies production's tri-state PATCH semantics on the two
 // metrics: an absent key keeps the current value, an explicit null clears it,
-// and a number sets it. Everything else is COALESCE.
+// and a number sets it. Everything else is COALESCE. member_of_group is not
+// part of the update contract (production drops the key), and a scope change
+// on a filtered policy is rejected (BCP-3896).
 func (f *fakeLlmGatewayServer) updateRateLimit(w http.ResponseWriter, r *http.Request, id string) {
 	p := f.findRateLimit(id)
 	if p == nil {
@@ -1224,6 +2295,30 @@ func (f *fakeLlmGatewayServer) updateRateLimit(w http.ResponseWriter, r *http.Re
 	if v, ok := raw["enabled"]; ok && string(v) != "null" {
 		_ = json.Unmarshal(v, &updated.Enabled)
 	}
+	// The targets are tri-state like the metrics (deserialize_explicit_null).
+	for key, dst := range map[string]**string{
+		"target_provider_id":    &updated.Targets.ProviderID,
+		"target_upstream_model": &updated.Targets.UpstreamModel,
+		"target_model_alias":    &updated.Targets.ModelAlias,
+		"target_mcp_server_id":  &updated.Targets.McpServerID,
+	} {
+		if v, ok := raw[key]; ok {
+			*dst = nil
+			if string(v) != "null" {
+				_ = json.Unmarshal(v, dst)
+			}
+		}
+	}
+	// change_note is a plain Option: an omitted note clears the last one.
+	var notePtr *string
+	if v, ok := raw["change_note"]; ok && string(v) != "null" {
+		_ = json.Unmarshal(v, &notePtr)
+	}
+	note, ok := fakeLlmChangeNote(w, notePtr)
+	if !ok {
+		return
+	}
+	updated.LastChangeNote = note
 
 	if updated.RequestsPerMinute != nil && *updated.RequestsPerMinute < 0 {
 		writeLlmError(w, http.StatusBadRequest, "requests_per_minute cannot be negative")
@@ -1238,7 +2333,18 @@ func (f *fakeLlmGatewayServer) updateRateLimit(w http.ResponseWriter, r *http.Re
 			"at least one of requests_per_minute or tokens_per_minute must be set")
 		return
 	}
-	if f.rateLimitScopeTaken(updated.ScopeType, updated.ScopeID, updated.ScopeValue, updated.TrafficType, p.ID) {
+	if updated.MemberOfGroup != nil &&
+		(updated.ScopeType != "user" || updated.ScopeID != nil || updated.ScopeValue != nil) {
+		writeLlmError(w, http.StatusBadRequest,
+			"this rate limit policy gives each member of '"+*updated.MemberOfGroup+
+				"' their own allowance, so its scope cannot be changed")
+		return
+	}
+	if !validLlmTargetShape(w, updated.Targets, updated.TrafficType) {
+		return
+	}
+	if f.rateLimitScopeTaken(updated.ScopeType, updated.ScopeID, updated.ScopeValue, updated.TrafficType,
+		updated.MemberOfGroup, updated.Targets, p.ID) {
 		writeLlmError(w, http.StatusConflict,
 			"A policy with this scope and traffic type already exists.")
 		return
@@ -1297,30 +2403,35 @@ func budgetJSON(b *fakeLlmTokenBudget) map[string]any {
 		"scope_type":            b.ScopeType,
 		"scope_id":              b.ScopeID,
 		"scope_value":           b.ScopeValue,
+		"member_of_group":       b.MemberOfGroup,
 		"period":                b.Period,
 		"token_limit":           b.TokenLimit,
 		"alert_thresholds":      thresholds,
 		"action_on_exhaust":     b.ActionOnExhaust,
 		"traffic_type":          b.TrafficType,
 		"enabled":               b.Enabled,
-		"cost_limit":            nil,
-		"currency":              "USD",
-		"target_provider_id":    nil,
-		"target_upstream_model": nil,
-		"target_model_alias":    nil,
+		"cost_limit":            b.CostLimit,
+		"currency":              b.Currency,
+		"target_provider_id":    b.Targets.ProviderID,
+		"target_upstream_model": b.Targets.UpstreamModel,
+		"target_model_alias":    b.Targets.ModelAlias,
+		"target_mcp_server_id":  b.Targets.McpServerID,
+		"last_change_note":      b.LastChangeNote,
 		"created_at":            fakeLlmTime,
 	}
 }
 
 // budgetScopeTaken mirrors the token_budgets_scope_unique_idx
-// (org, scope_type, scope_id, scope_value, traffic_type, period).
-func (f *fakeLlmGatewayServer) budgetScopeTaken(scopeType string, scopeID, scopeValue *string, trafficType, period, excludeID string) bool {
+// (org, scope_type, scope_id, scope_value, traffic_type, period,
+// member_of_group, the four targets — V73).
+func (f *fakeLlmGatewayServer) budgetScopeTaken(scopeType string, scopeID, scopeValue *string, trafficType, period string, memberOfGroup *string, targets fakeLlmTargets, excludeID string) bool {
 	for _, b := range f.budgets {
 		if b.ID == excludeID {
 			continue
 		}
 		if b.ScopeType == scopeType && strPtrEq(b.ScopeID, scopeID) &&
-			strPtrEq(b.ScopeValue, scopeValue) && b.TrafficType == trafficType && b.Period == period {
+			strPtrEq(b.ScopeValue, scopeValue) && b.TrafficType == trafficType && b.Period == period &&
+			strPtrEq(b.MemberOfGroup, memberOfGroup) && b.Targets.eq(targets) {
 			return true
 		}
 	}
@@ -1360,31 +2471,48 @@ func (f *fakeLlmGatewayServer) handleBudgets(w http.ResponseWriter, r *http.Requ
 
 func (f *fakeLlmGatewayServer) createBudget(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name            string  `json:"name"`
-		ScopeType       string  `json:"scope_type"`
-		ScopeID         *string `json:"scope_id"`
-		ScopeValue      *string `json:"scope_value"`
-		Period          string  `json:"period"`
-		TokenLimit      int64   `json:"token_limit"`
-		AlertThresholds []int64 `json:"alert_thresholds"`
-		ActionOnExhaust *string `json:"action_on_exhaust"`
-		TrafficType     *string `json:"traffic_type"`
+		Name            string   `json:"name"`
+		ScopeType       string   `json:"scope_type"`
+		ScopeID         *string  `json:"scope_id"`
+		ScopeValue      *string  `json:"scope_value"`
+		MemberOfGroup   *string  `json:"member_of_group"`
+		Period          string   `json:"period"`
+		TokenLimit      *int64   `json:"token_limit"`
+		CostLimit       *float64 `json:"cost_limit"`
+		Currency        *string  `json:"currency"`
+		AlertThresholds []int64  `json:"alert_thresholds"`
+		ActionOnExhaust *string  `json:"action_on_exhaust"`
+		TrafficType     *string  `json:"traffic_type"`
+		ChangeNote      *string  `json:"change_note"`
+		fakeLlmTargets
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeLlmError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if body.TokenLimit < 0 {
+	// token_limit is a required i64 in CreateBudgetRequest: a missing key is
+	// an axum Json rejection (plain-text 422), not a defaulted 0.
+	if body.TokenLimit == nil {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte("Failed to deserialize the JSON body into the target type: missing field `token_limit`"))
+		return
+	}
+	tokenLimit := *body.TokenLimit
+	if tokenLimit < 0 {
 		writeLlmError(w, http.StatusBadRequest, "token_limit must be non-negative")
 		return
 	}
-	if body.TokenLimit == 0 {
+	if tokenLimit == 0 && (body.CostLimit == nil || *body.CostLimit <= 0) {
 		writeLlmError(w, http.StatusBadRequest,
 			"At least one limit is required: token_limit or cost_limit")
 		return
 	}
 	if !slices.Contains([]string{"daily", "weekly", "monthly"}, body.Period) {
 		writeLlmError(w, http.StatusBadRequest, "invalid period: "+body.Period)
+		return
+	}
+	group, ok := fakeMemberOfGroupShape(w, body.MemberOfGroup, body.ScopeType, body.ScopeID, body.ScopeValue)
+	if !ok {
 		return
 	}
 
@@ -1400,8 +2528,25 @@ func (f *fakeLlmGatewayServer) createBudget(w http.ResponseWriter, r *http.Reque
 	if body.TrafficType != nil {
 		trafficType = *body.TrafficType
 	}
+	if !validLlmTargetShape(w, body.fakeLlmTargets, trafficType) {
+		return
+	}
+	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
+	if !ok {
+		return
+	}
+	currency := "USD"
+	if body.Currency != nil {
+		currency = *body.Currency
+	}
+	var costLimit *float64
+	if body.CostLimit != nil {
+		c := fakeLlmDecimal4(*body.CostLimit)
+		costLimit = &c
+	}
 
-	if f.budgetScopeTaken(body.ScopeType, body.ScopeID, body.ScopeValue, trafficType, body.Period, "") {
+	if f.budgetScopeTaken(body.ScopeType, body.ScopeID, body.ScopeValue, trafficType, body.Period, group,
+		body.fakeLlmTargets, "") {
 		writeLlmError(w, http.StatusConflict,
 			"A budget with this scope, target, traffic type, and period already exists. "+
 				"Edit the existing one, or vary the scope, target, traffic type, or period.")
@@ -1414,20 +2559,28 @@ func (f *fakeLlmGatewayServer) createBudget(w http.ResponseWriter, r *http.Reque
 		ScopeType:       body.ScopeType,
 		ScopeID:         body.ScopeID,
 		ScopeValue:      body.ScopeValue,
+		MemberOfGroup:   group,
 		Period:          body.Period,
-		TokenLimit:      body.TokenLimit,
+		TokenLimit:      tokenLimit,
+		CostLimit:       costLimit,
+		Currency:        currency,
 		AlertThresholds: thresholds,
 		ActionOnExhaust: action,
 		TrafficType:     trafficType,
 		Enabled:         true, // create has no enabled field
+		Targets:         body.fakeLlmTargets,
+		LastChangeNote:  note,
 	}
 	f.budgets = append(f.budgets, b)
 	_ = json.NewEncoder(w).Encode(budgetJSON(b))
 }
 
 // updateBudget applies production's COALESCE semantics: present non-null
-// keys overwrite, everything else keeps. The scope columns are not part of
-// the update contract at all.
+// keys overwrite, everything else keeps, and cost_limit 0 clears. The scope,
+// currency and target columns are not part of the update contract at all,
+// and — like production — nothing but the change note is validated: a
+// traffic_type that contradicts a stored target trips the V54/V73 CHECK,
+// which surfaces as a 500.
 func (f *fakeLlmGatewayServer) updateBudget(w http.ResponseWriter, r *http.Request, id string) {
 	b := f.findBudget(id)
 	if b == nil {
@@ -1436,20 +2589,35 @@ func (f *fakeLlmGatewayServer) updateBudget(w http.ResponseWriter, r *http.Reque
 	}
 
 	var body struct {
-		Name            *string `json:"name"`
-		TokenLimit      *int64  `json:"token_limit"`
-		AlertThresholds []int64 `json:"alert_thresholds"`
-		Enabled         *bool   `json:"enabled"`
-		Period          *string `json:"period"`
-		ActionOnExhaust *string `json:"action_on_exhaust"`
-		TrafficType     *string `json:"traffic_type"`
+		Name            *string  `json:"name"`
+		TokenLimit      *int64   `json:"token_limit"`
+		AlertThresholds []int64  `json:"alert_thresholds"`
+		Enabled         *bool    `json:"enabled"`
+		Period          *string  `json:"period"`
+		ActionOnExhaust *string  `json:"action_on_exhaust"`
+		TrafficType     *string  `json:"traffic_type"`
+		CostLimit       *float64 `json:"cost_limit"`
+		ChangeNote      *string  `json:"change_note"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeLlmError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	note, ok := fakeLlmChangeNote(w, body.ChangeNote)
+	if !ok {
+		return
+	}
 
 	updated := *b
+	updated.LastChangeNote = note
+	if body.CostLimit != nil {
+		if *body.CostLimit == 0 {
+			updated.CostLimit = nil
+		} else {
+			c := fakeLlmDecimal4(*body.CostLimit)
+			updated.CostLimit = &c
+		}
+	}
 	if body.Name != nil {
 		updated.Name = *body.Name
 	}
@@ -1471,9 +2639,14 @@ func (f *fakeLlmGatewayServer) updateBudget(w http.ResponseWriter, r *http.Reque
 	if body.TrafficType != nil {
 		updated.TrafficType = *body.TrafficType
 	}
+	if !validLlmTargetShape(httptest.NewRecorder(), updated.Targets, updated.TrafficType) {
+		writeLlmError(w, http.StatusInternalServerError,
+			"error returned from database: new row for relation \"token_budgets\" violates check constraint")
+		return
+	}
 
 	if f.budgetScopeTaken(updated.ScopeType, updated.ScopeID, updated.ScopeValue,
-		updated.TrafficType, updated.Period, b.ID) {
+		updated.TrafficType, updated.Period, updated.MemberOfGroup, updated.Targets, b.ID) {
 		writeLlmError(w, http.StatusConflict,
 			"A budget with this scope, target, traffic type, and period already exists. "+
 				"Edit the existing one, or vary the scope, target, traffic type, or period.")
@@ -1527,11 +2700,7 @@ func (f *fakeLlmGatewayServer) handleGovernanceConfig(w http.ResponseWriter, r *
 
 	switch r.Method {
 	case http.MethodGet:
-		val := false
-		if f.governance != nil {
-			val = *f.governance
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"require_pricing_for_mappings": val})
+		_ = json.NewEncoder(w).Encode(f.governanceJSON())
 	case http.MethodPut:
 		var raw map[string]json.RawMessage
 		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
@@ -1546,11 +2715,63 @@ func (f *fakeLlmGatewayServer) handleGovernanceConfig(w http.ResponseWriter, r *
 				"missing field `require_pricing_for_mappings`", http.StatusUnprocessableEntity)
 			return
 		}
+		// The later fields are #[serde(default)]: an omitted key takes the
+		// default rather than keeping the stored value, and the row is
+		// upserted whole.
+		posture, routing := f.defaultPostureLocked(), false
+		if v, ok := raw["default_model_access"]; ok {
+			_ = json.Unmarshal(v, &posture)
+		}
+		if v, ok := raw["require_routing_policy"]; ok {
+			_ = json.Unmarshal(v, &routing)
+		}
+		if !slices.Contains([]string{"allow", "deny"}, posture) {
+			http.Error(w, "Failed to deserialize the JSON body into the target type: "+
+				"default_model_access: unknown variant `"+posture+"`", http.StatusUnprocessableEntity)
+			return
+		}
+		// From v2.67.0 the handler refuses an open posture before writing
+		// anything (routes/admin/governance_config.rs reject_open_posture).
+		if posture == "allow" && !f.predatesAlwaysDeny {
+			writeLlmError(w, http.StatusBadRequest,
+				"default_model_access must be 'deny': model access is deny-by-default for every "+
+					"organization. Grant access with allowlist model access policies instead.")
+			return
+		}
 		f.governance = &val
-		_ = json.NewEncoder(w).Encode(map[string]any{"require_pricing_for_mappings": val})
+		f.defaultModelAccess = posture
+		f.requireRoutingPolicy = routing
+		_ = json.NewEncoder(w).Encode(f.governanceJSON())
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// governanceJSON renders the stored row, or the column defaults when none
+// exists. Callers hold f.mu.
+func (f *fakeLlmGatewayServer) governanceJSON() map[string]any {
+	pricing := false
+	if f.governance != nil {
+		pricing = *f.governance
+	}
+	posture := f.defaultModelAccess
+	if posture == "" {
+		posture = f.defaultPostureLocked()
+	}
+	return map[string]any{
+		"require_pricing_for_mappings": pricing,
+		"default_model_access":         posture,
+		"require_routing_policy":       f.requireRoutingPolicy,
+	}
+}
+
+// defaultPostureLocked is the posture an org with no stored value has: deny
+// from v2.67.0, allow before it. Callers hold f.mu.
+func (f *fakeLlmGatewayServer) defaultPostureLocked() string {
+	if f.predatesAlwaysDeny {
+		return "allow"
+	}
+	return "deny"
 }
 
 // setGovernanceValue flips the stored governance flag out-of-band, as if an
@@ -1673,6 +2894,7 @@ func pricingJSON(v *fakeLlmPricingVersion) map[string]any {
 		"catalog_slug":                        v.CatalogSlug,
 		"cache_read_cost_per_million_tokens":  v.CacheRead,
 		"cache_write_cost_per_million_tokens": v.CacheWrite,
+		"long_context":                        v.LongContext,
 		"sync_mode":                           v.SyncMode,
 		"change_source":                       v.ChangeSource,
 		"change_reason":                       v.ChangeReason,
@@ -1680,6 +2902,47 @@ func pricingJSON(v *fakeLlmPricingVersion) map[string]any {
 		"created_by_email":                    "admin@example.com",
 		"is_archived":                         v.IsArchived,
 	}
+}
+
+// fakeLlmLongContext is a version's long-context tier (BCP-3904): five
+// columns that are all set or all null, rendered as one nested object.
+type fakeLlmLongContext struct {
+	ThresholdPromptTokens int64    `json:"threshold_prompt_tokens"`
+	InputCost             float64  `json:"input_cost_per_million_tokens"`
+	OutputCost            float64  `json:"output_cost_per_million_tokens"`
+	CacheRead             *float64 `json:"cache_read_cost_per_million_tokens"`
+	CacheWrite            *float64 `json:"cache_write_cost_per_million_tokens"`
+}
+
+func (t *fakeLlmLongContext) eq(o *fakeLlmLongContext) bool {
+	if (t == nil) != (o == nil) {
+		return false
+	}
+	return t == nil || (t.ThresholdPromptTokens == o.ThresholdPromptTokens && t.InputCost == o.InputCost &&
+		t.OutputCost == o.OutputCost && floatPtrEq(t.CacheRead, o.CacheRead) && floatPtrEq(t.CacheWrite, o.CacheWrite))
+}
+
+// validLlmLongContext mirrors LongContextTierRequest::validate.
+func validLlmLongContext(w http.ResponseWriter, t *fakeLlmLongContext) bool {
+	if t == nil {
+		return true
+	}
+	if t.ThresholdPromptTokens <= 0 {
+		writeLlmError(w, http.StatusBadRequest, fmt.Sprintf(
+			"long_context.threshold_prompt_tokens must be greater than 0, got %d", t.ThresholdPromptTokens))
+		return false
+	}
+	for name, v := range map[string]*float64{
+		"input_cost_per_million_tokens": &t.InputCost, "output_cost_per_million_tokens": &t.OutputCost,
+		"cache_read_cost_per_million_tokens": t.CacheRead, "cache_write_cost_per_million_tokens": t.CacheWrite,
+	} {
+		if v != nil && (math.IsNaN(*v) || *v < 0) {
+			writeLlmError(w, http.StatusBadRequest, fmt.Sprintf(
+				"long_context.%s must be a number greater than or equal to 0, got %v", name, *v))
+			return false
+		}
+	}
+	return true
 }
 
 func floatPtrEq(a, b *float64) bool {
@@ -1691,21 +2954,25 @@ func floatPtrEq(a, b *float64) bool {
 
 func (f *fakeLlmGatewayServer) createPricing(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ModelProvider *string  `json:"model_provider"`
-		ModelPattern  string   `json:"model_pattern"`
-		InputCost     float64  `json:"input_cost_per_million_tokens"`
-		OutputCost    float64  `json:"output_cost_per_million_tokens"`
-		EffectiveFrom *string  `json:"effective_from"`
-		ProviderID    *string  `json:"provider_id"`
-		CatalogSlug   *string  `json:"catalog_slug"`
-		SyncMode      *string  `json:"sync_mode"`
-		ChangeReason  *string  `json:"change_reason"`
-		CacheRead     *float64 `json:"cache_read_cost_per_million_tokens"`
-		CacheWrite    *float64 `json:"cache_write_cost_per_million_tokens"`
+		ModelProvider *string             `json:"model_provider"`
+		ModelPattern  string              `json:"model_pattern"`
+		InputCost     float64             `json:"input_cost_per_million_tokens"`
+		OutputCost    float64             `json:"output_cost_per_million_tokens"`
+		EffectiveFrom *string             `json:"effective_from"`
+		ProviderID    *string             `json:"provider_id"`
+		CatalogSlug   *string             `json:"catalog_slug"`
+		SyncMode      *string             `json:"sync_mode"`
+		ChangeReason  *string             `json:"change_reason"`
+		CacheRead     *float64            `json:"cache_read_cost_per_million_tokens"`
+		CacheWrite    *float64            `json:"cache_write_cost_per_million_tokens"`
+		LongContext   *fakeLlmLongContext `json:"long_context"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "Failed to parse the request body as JSON: "+err.Error(),
 			http.StatusUnprocessableEntity)
+		return
+	}
+	if !validLlmLongContext(w, body.LongContext) {
 		return
 	}
 
@@ -1746,12 +3013,12 @@ func (f *fakeLlmGatewayServer) createPricing(w http.ResponseWriter, r *http.Requ
 	current := pricingCurrentOf(group, now)
 
 	// Skip-on-no-op: a non-future write matching the current effective
-	// version (costs, cache rates, sync mode; not archived) returns the
-	// current row without inserting.
+	// version (costs, cache rates, long-context tier, sync mode; not
+	// archived) returns the current row without inserting.
 	if !isFuture && current != nil && !current.IsArchived &&
 		current.InputCost == body.InputCost && current.OutputCost == body.OutputCost &&
 		floatPtrEq(current.CacheRead, body.CacheRead) && floatPtrEq(current.CacheWrite, body.CacheWrite) &&
-		current.SyncMode == syncMode {
+		current.LongContext.eq(body.LongContext) && current.SyncMode == syncMode {
 		_ = json.NewEncoder(w).Encode(pricingJSON(current))
 		return
 	}
@@ -1774,13 +3041,16 @@ func (f *fakeLlmGatewayServer) createPricing(w http.ResponseWriter, r *http.Requ
 	}
 
 	v := &fakeLlmPricingVersion{
-		ID:               f.newID("ffff"),
-		ModelProvider:    modelProvider,
-		ModelPattern:     body.ModelPattern,
-		InputCost:        body.InputCost,
-		OutputCost:       body.OutputCost,
-		CacheRead:        body.CacheRead,
-		CacheWrite:       body.CacheWrite,
+		ID:            f.newID("ffff"),
+		ModelProvider: modelProvider,
+		ModelPattern:  body.ModelPattern,
+		InputCost:     body.InputCost,
+		OutputCost:    body.OutputCost,
+		CacheRead:     body.CacheRead,
+		CacheWrite:    body.CacheWrite,
+		// Like production, a new version takes the tier from the request
+		// alone: nothing is inherited from the version it supersedes.
+		LongContext:      body.LongContext,
 		EffectiveFrom:    eff,
 		EffectiveFromRaw: raw,
 		ProviderID:       body.ProviderID,
@@ -1897,6 +3167,15 @@ func (f *fakeLlmGatewayServer) updatePricing(w http.ResponseWriter, r *http.Requ
 			updated.CacheWrite = nil
 		} else {
 			_ = json.Unmarshal(field, &updated.CacheWrite)
+		}
+	}
+	if field, ok := raw["long_context"]; ok {
+		updated.LongContext = nil
+		if string(field) != "null" {
+			_ = json.Unmarshal(field, &updated.LongContext)
+			if !validLlmLongContext(w, updated.LongContext) {
+				return
+			}
 		}
 	}
 
